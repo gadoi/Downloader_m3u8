@@ -11,10 +11,14 @@ import time
 import shutil
 import threading
 import ssl
+import requests
+import urllib3
+
+# Disable insecure warnings
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # Create SSL context to bypass certificate verification for sites with SSL issues
 ssl_context = ssl._create_unverified_context()
-
 
 PORT = 12345
 SCRATCH_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -47,12 +51,17 @@ def add_log(message):
         print(log_line)
 
 def parse_m3u8(playlist_url):
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-    req = urllib.request.Request(playlist_url, headers=headers)
-    with urllib.request.urlopen(req, context=ssl_context) as response:
-        content = response.read().decode('utf-8')
-    
     parsed_playlist = urllib.parse.urlparse(playlist_url)
+    referer = f"{parsed_playlist.scheme}://{parsed_playlist.netloc}/"
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Referer': referer,
+        'Accept': '*/*'
+    }
+    response = requests.get(playlist_url, headers=headers, verify=False, timeout=30)
+    response.raise_for_status()
+    content = response.text
+    
     base_dir_url = playlist_url.rsplit('/', 1)[0] + '/'
     base_domain_url = f"{parsed_playlist.scheme}://{parsed_playlist.netloc}"
     
@@ -80,13 +89,12 @@ def download_segment(args):
     if cancel_flag.is_set():
         return None, False
         
-    url, index, total_segments = args
+    url, index, total_segments, session = args
     temp_path = os.path.join(TEMP_DIR, f"segment_{index:05d}.ts")
     
     if os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
         return temp_path, True
         
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
     max_retries = 8
     
     for attempt in range(1, max_retries + 1):
@@ -94,29 +102,30 @@ def download_segment(args):
             return None, False
             
         try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=30, context=ssl_context) as response:
-                data = response.read()
+            response = session.get(url, timeout=30, verify=False)
+            if response.status_code == 200:
                 with open(temp_path, "wb") as f:
-                    f.write(data)
-            return temp_path, True
-        except urllib.error.HTTPError as e:
-            if attempt == max_retries:
-                add_log(f"Lỗi tải đoạn {index} (HTTP {e.code}): {e.reason}")
-                return temp_path, False
-            if e.code in [429, 503, 504]:
-                # Server too busy or rate limited, back off longer
+                    f.write(response.content)
+                return temp_path, True
+            
+            if response.status_code in [429, 503, 504]:
+                if attempt == max_retries:
+                    add_log(f"Lỗi tải đoạn {index} (HTTP {response.status_code}): {response.reason}")
+                    return temp_path, False
                 time.sleep(attempt * 4)
             else:
+                if attempt == max_retries:
+                    add_log(f"Lỗi tải đoạn {index} (HTTP {response.status_code}): {response.reason}")
+                    return temp_path, False
                 time.sleep(attempt * 2)
         except Exception as e:
             if attempt == max_retries:
                 add_log(f"Lỗi tải đoạn {index}: {e}")
                 return temp_path, False
-            # Backoff retry delay
             time.sleep(attempt * 2)
             
     return temp_path, False
+
 
 def run_download_thread(url, output_file):
     global active_executor
@@ -161,119 +170,143 @@ def run_download_thread(url, output_file):
                 except:
                     pass
 
-    download_args = [(seg_url, i, total) for i, seg_url in enumerate(segments)]
+    # Create the HTTP session with connection pooling
+    from requests.adapters import HTTPAdapter
+    parsed_playlist = urllib.parse.urlparse(url)
+    referer = f"{parsed_playlist.scheme}://{parsed_playlist.netloc}/"
     
-    completed = 0
-    failed_indices = []
-    start_time = time.time()
+    session = requests.Session()
+    session.headers.update({
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Referer': referer,
+        'Accept': '*/*',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'Connection': 'keep-alive'
+    })
     
-    max_workers = 4
-    
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        active_executor = executor
-        futures = {executor.submit(download_segment, arg): arg for arg in download_args}
+    # Configure pool size (e.g. 15 connections)
+    adapter = HTTPAdapter(pool_connections=15, pool_maxsize=15)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+
+    try:
+        download_args = [(seg_url, i, total, session) for i, seg_url in enumerate(segments)]
         
-        for future in concurrent.futures.as_completed(futures):
-            if cancel_flag.is_set():
-                break
-                
-            arg = futures[future]
-            index = arg[1]
-            try:
-                path, success = future.result()
-                if success:
-                    completed += 1
-                else:
-                    failed_indices.append(index)
-            except Exception as exc:
-                add_log(f"Lỗi tải đoạn {index}: {exc}")
-                failed_indices.append(index)
-                
-            # Update speed and ETA
-            elapsed = time.time() - start_time
-            speed = completed / elapsed if elapsed > 0 else 0
-            eta = (total - completed) / speed if speed > 0 else 0
-            
-            with state_lock:
-                download_state["completed_segments"] = completed
-                download_state["speed"] = round(speed, 2)
-                download_state["eta"] = int(eta)
-                
-            if completed % 25 == 0 or completed == total:
-                add_log(f"Đã tải {completed}/{total} phân đoạn ({completed/total*100:.1f}%) | Tốc độ: {speed:.1f} seg/s")
-
-    if cancel_flag.is_set():
-        with state_lock:
-            download_state["status"] = "cancelled"
-        add_log("Tải xuống đã bị hủy bởi người dùng.")
-        cleanup_temp()
-        return
-
-    # Retry failed segments
-    if failed_indices:
-        add_log(f"Đang tải lại {len(failed_indices)} phân đoạn bị lỗi...")
-        retry_args = [download_args[i] for i in failed_indices]
+        completed = 0
         failed_indices = []
+        start_time = time.time()
         
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            futures = {executor.submit(download_segment, arg): arg for arg in retry_args}
+        # Use 10 workers for concurrent downloads with Connection Pool
+        max_workers = 10
+        
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            active_executor = executor
+            futures = {executor.submit(download_segment, arg): arg for arg in download_args}
+            
             for future in concurrent.futures.as_completed(futures):
                 if cancel_flag.is_set():
                     break
+                    
                 arg = futures[future]
                 index = arg[1]
                 try:
                     path, success = future.result()
                     if success:
                         completed += 1
-                        with state_lock:
-                            download_state["completed_segments"] = completed
                     else:
                         failed_indices.append(index)
                 except Exception as exc:
+                    add_log(f"Lỗi tải đoạn {index}: {exc}")
                     failed_indices.append(index)
                     
+                # Update speed and ETA
+                elapsed = time.time() - start_time
+                speed = completed / elapsed if elapsed > 0 else 0
+                eta = (total - completed) / speed if speed > 0 else 0
+                
+                with state_lock:
+                    download_state["completed_segments"] = completed
+                    download_state["speed"] = round(speed, 2)
+                    download_state["eta"] = int(eta)
+                    
+                if completed % 25 == 0 or completed == total:
+                    add_log(f"Đã tải {completed}/{total} phân đoạn ({completed/total*100:.1f}%) | Tốc độ: {speed:.1f} seg/s")
+
         if cancel_flag.is_set():
             with state_lock:
                 download_state["status"] = "cancelled"
             add_log("Tải xuống đã bị hủy bởi người dùng.")
             cleanup_temp()
             return
-            
-    if failed_indices:
-        add_log(f"Cảnh báo: Có {len(failed_indices)} phân đoạn không tải được. Tiến hành ghép file mặc dù có thể bị gián đoạn.")
 
-    with state_lock:
-        download_state["status"] = "merging"
-    add_log("Đang tiến hành ghép các phân đoạn thành video hoàn chỉnh...")
-    
-    try:
-        # Make sure output directory exists
-        out_dir = os.path.dirname(output_file)
-        if out_dir and not os.path.exists(out_dir):
-            os.makedirs(out_dir, exist_ok=True)
+        # Retry failed segments
+        if failed_indices:
+            add_log(f"Đang tải lại {len(failed_indices)} phân đoạn bị lỗi...")
+            retry_args = [download_args[i] for i in failed_indices]
+            failed_indices = []
             
-        segment_files = [f for f in os.listdir(TEMP_DIR) if f.startswith("segment_") and f.endswith(".ts")]
-        segment_files.sort()
-        
-        with open(output_file, "wb") as outfile:
-            for filename in segment_files:
-                file_path = os.path.join(TEMP_DIR, filename)
-                with open(file_path, "rb") as infile:
-                    shutil.copyfileobj(infile, outfile)
-                    
-        total_size_mb = os.path.getsize(output_file) / (1024 * 1024)
-        add_log(f"Hoàn thành ghép file: {output_file} ({total_size_mb:.2f} MB)")
-        
+            # Retry sequentially (1 worker) to prevent any rate limit trigger on failed segments
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                futures = {executor.submit(download_segment, arg): arg for arg in retry_args}
+                for future in concurrent.futures.as_completed(futures):
+                    if cancel_flag.is_set():
+                        break
+                    arg = futures[future]
+                    index = arg[1]
+                    try:
+                        path, success = future.result()
+                        if success:
+                            completed += 1
+                            with state_lock:
+                                download_state["completed_segments"] = completed
+                        else:
+                            failed_indices.append(index)
+                    except Exception as exc:
+                        failed_indices.append(index)
+                        
+            if cancel_flag.is_set():
+                with state_lock:
+                    download_state["status"] = "cancelled"
+                add_log("Tải xuống đã bị hủy bởi người dùng.")
+                cleanup_temp()
+                return
+                
+        if failed_indices:
+            add_log(f"Cảnh báo: Có {len(failed_indices)} phân đoạn không tải được. Tiến hành ghép file mặc dù có thể bị gián đoạn.")
+
         with state_lock:
-            download_state["status"] = "completed"
-    except Exception as e:
-        with state_lock:
-            download_state["status"] = "failed"
-            download_state["error_message"] = f"Lỗi ghép file: {e}"
-        add_log(f"Lỗi ghép file: {e}")
+            download_state["status"] = "merging"
+        add_log("Đang tiến hành ghép các phân đoạn thành video hoàn chỉnh...")
         
-    cleanup_temp()
+        try:
+            # Make sure output directory exists
+            out_dir = os.path.dirname(output_file)
+            if out_dir and not os.path.exists(out_dir):
+                os.makedirs(out_dir, exist_ok=True)
+                
+            segment_files = [f for f in os.listdir(TEMP_DIR) if f.startswith("segment_") and f.endswith(".ts")]
+            segment_files.sort()
+            
+            with open(output_file, "wb") as outfile:
+                for filename in segment_files:
+                    file_path = os.path.join(TEMP_DIR, filename)
+                    with open(file_path, "rb") as infile:
+                        shutil.copyfileobj(infile, outfile)
+                        
+            total_size_mb = os.path.getsize(output_file) / (1024 * 1024)
+            add_log(f"Hoàn thành ghép file: {output_file} ({total_size_mb:.2f} MB)")
+            
+            with state_lock:
+                download_state["status"] = "completed"
+        except Exception as e:
+            with state_lock:
+                download_state["status"] = "failed"
+                download_state["error_message"] = f"Lỗi ghép file: {e}"
+            add_log(f"Lỗi ghép file: {e}")
+            
+    finally:
+        session.close()
+        cleanup_temp()
 
 def cleanup_temp():
     if os.path.exists(TEMP_DIR):
