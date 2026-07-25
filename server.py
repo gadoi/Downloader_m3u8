@@ -98,7 +98,7 @@ def download_segment(args):
     if os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
         return temp_path, True
         
-    max_retries = 8
+    max_retries = 25  # High retry limit for unstable servers
     
     for attempt in range(1, max_retries + 1):
         if cancel_flag.is_set():
@@ -126,19 +126,26 @@ def download_segment(args):
                     f.write(response.content)
                 return temp_path, True
             
-            # Handle Server Rate Limits/Errors
+            # Handle Server Rate Limits/Errors (HTTP 429, 503, 504, 528)
             if response.status_code in [429, 503, 504, 528]:
                 with pause_lock:
                     now = time.time()
-                    if global_pause_until < now + 15:
-                        global_pause_until = now + 15
-                        add_log(f"Đoạn {index} gặp lỗi HTTP {response.status_code} ({response.reason}). Tạm dừng toàn bộ luồng trong 15 giây...")
+                    # Progressive pause: if we are already close to the end of a pause, double it to 30s
+                    pause_duration = 15
+                    if global_pause_until > now - 5:
+                        pause_duration = 30
+                    global_pause_until = now + pause_duration
+                    
+                if attempt in [3, 6, 12, 18, 24] or attempt == max_retries:
+                    add_log(f"Đoạn {index} gặp lỗi HTTP {response.status_code} ({response.reason}). Thử lại lần {attempt}/{max_retries} sau khi tạm dừng {pause_duration} giây...")
                 
                 if attempt == max_retries:
                     add_log(f"Lỗi tải đoạn {index} (HTTP {response.status_code}): {response.reason}")
                     return temp_path, False
-                time.sleep(attempt * 4)
+                time.sleep(min(45, attempt * 3))
             else:
+                if attempt in [3, 6, 12, 18, 24] or attempt == max_retries:
+                    add_log(f"Đoạn {index} gặp lỗi HTTP {response.status_code} ({response.reason}). Thử lại lần {attempt}/{max_retries}...")
                 if attempt == max_retries:
                     add_log(f"Lỗi tải đoạn {index} (HTTP {response.status_code}): {response.reason}")
                     return temp_path, False
@@ -146,14 +153,18 @@ def download_segment(args):
         except Exception as e:
             with pause_lock:
                 now = time.time()
-                if global_pause_until < now + 10:
-                    global_pause_until = now + 10
-                    add_log(f"Đoạn {index} bị lỗi kết nối hoặc timeout ({type(e).__name__}). Tạm dừng toàn bộ luồng trong 10 giây...")
+                pause_duration = 10
+                if global_pause_until > now - 5:
+                    pause_duration = 20
+                global_pause_until = now + pause_duration
+                
+            if attempt in [3, 6, 12, 18, 24] or attempt == max_retries:
+                add_log(f"Đoạn {index} lỗi kết nối/timeout ({type(e).__name__}). Thử lại lần {attempt}/{max_retries} sau khi tạm dừng {pause_duration} giây...")
             
             if attempt == max_retries:
                 add_log(f"Lỗi tải đoạn {index} sau {max_retries} lần thử: {e}")
                 return temp_path, False
-            time.sleep(attempt * 2)
+            time.sleep(min(30, attempt * 2))
             
     return temp_path, False
 
