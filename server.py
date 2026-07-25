@@ -37,6 +37,8 @@ download_state = {
 }
 
 state_lock = threading.Lock()
+pause_lock = threading.Lock()
+global_pause_until = 0.0
 cancel_flag = threading.Event()
 active_executor = None
 
@@ -86,6 +88,7 @@ def parse_m3u8(playlist_url):
     return segments
 
 def download_segment(args):
+    global global_pause_until
     if cancel_flag.is_set():
         return None, False
         
@@ -101,6 +104,21 @@ def download_segment(args):
         if cancel_flag.is_set():
             return None, False
             
+        # 1. Check and wait for global pause
+        while True:
+            if cancel_flag.is_set():
+                return None, False
+            with state_lock:
+                pause_time = global_pause_until
+            now = time.time()
+            if now < pause_time:
+                time.sleep(1.0)
+            else:
+                break
+                
+        # 2. Add a tiny jitter/pacing to prevent request collision
+        time.sleep(0.05)
+
         try:
             response = session.get(url, timeout=30, verify=False)
             if response.status_code == 200:
@@ -108,7 +126,14 @@ def download_segment(args):
                     f.write(response.content)
                 return temp_path, True
             
-            if response.status_code in [429, 503, 504]:
+            # Handle Server Rate Limits/Errors
+            if response.status_code in [429, 503, 504, 528]:
+                with pause_lock:
+                    now = time.time()
+                    if global_pause_until < now + 15:
+                        global_pause_until = now + 15
+                        add_log(f"Đoạn {index} gặp lỗi HTTP {response.status_code} ({response.reason}). Tạm dừng toàn bộ luồng trong 15 giây...")
+                
                 if attempt == max_retries:
                     add_log(f"Lỗi tải đoạn {index} (HTTP {response.status_code}): {response.reason}")
                     return temp_path, False
@@ -119,8 +144,14 @@ def download_segment(args):
                     return temp_path, False
                 time.sleep(attempt * 2)
         except Exception as e:
+            with pause_lock:
+                now = time.time()
+                if global_pause_until < now + 10:
+                    global_pause_until = now + 10
+                    add_log(f"Đoạn {index} bị lỗi kết nối hoặc timeout ({type(e).__name__}). Tạm dừng toàn bộ luồng trong 10 giây...")
+            
             if attempt == max_retries:
-                add_log(f"Lỗi tải đoạn {index}: {e}")
+                add_log(f"Lỗi tải đoạn {index} sau {max_retries} lần thử: {e}")
                 return temp_path, False
             time.sleep(attempt * 2)
             
