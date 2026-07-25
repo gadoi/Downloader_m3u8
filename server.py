@@ -127,7 +127,7 @@ def download_segment(args):
     return temp_path, False
 
 
-def run_download_thread(url, output_file):
+def run_download_thread(url, output_file, threads):
     global active_executor
     
     with state_lock:
@@ -184,8 +184,10 @@ def run_download_thread(url, output_file):
         'Connection': 'keep-alive'
     })
     
-    # Configure pool size (e.g. 15 connections)
-    adapter = HTTPAdapter(pool_connections=15, pool_maxsize=15)
+    # Configure pool size matching the thread count
+    max_workers = max(1, min(threads, 32))
+    pool_size = max(15, max_workers)
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
 
@@ -195,9 +197,6 @@ def run_download_thread(url, output_file):
         completed = 0
         failed_indices = []
         start_time = time.time()
-        
-        # Use 10 workers for concurrent downloads with Connection Pool
-        max_workers = 10
         
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             active_executor = executor
@@ -348,6 +347,7 @@ class DownloaderHandler(http.server.BaseHTTPRequestHandler):
                 data = json.loads(post_data.decode('utf-8'))
                 url = data.get("url")
                 output_path = data.get("outputPath")
+                threads = int(data.get("threads", 10))
                 
                 if not url or not output_path:
                     self.send_json_response({"success": False, "error": "Thiếu URL hoặc đường dẫn xuất file"}, 400)
@@ -360,7 +360,7 @@ class DownloaderHandler(http.server.BaseHTTPRequestHandler):
                 
                 # Start background download thread
                 cancel_flag.clear()
-                t = threading.Thread(target=run_download_thread, args=(url, output_path))
+                t = threading.Thread(target=run_download_thread, args=(url, output_path, threads))
                 t.daemon = True
                 t.start()
                 

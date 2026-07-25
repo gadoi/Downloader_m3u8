@@ -1,6 +1,7 @@
 // UI Elements
 const m3u8UrlInput = document.getElementById('m3u8Url');
 const outputPathInput = document.getElementById('outputPath');
+const threadsInput = document.getElementById('threads');
 const startBtn = document.getElementById('startBtn');
 const cancelBtn = document.getElementById('cancelBtn');
 const progressSection = document.getElementById('progressSection');
@@ -45,6 +46,7 @@ clearLogsBtn.addEventListener('click', () => {
 startBtn.addEventListener('click', async () => {
     const url = m3u8UrlInput.value.trim();
     const outputPath = outputPathInput.value.trim();
+    const threads = parseInt(threadsInput.value) || 10;
 
     if (!url || !outputPath) {
         alert('Vui lòng điền đầy đủ URL và đường dẫn xuất file!');
@@ -61,7 +63,7 @@ startBtn.addEventListener('click', async () => {
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ url, outputPath })
+            body: JSON.stringify({ url, outputPath, threads })
         });
 
         const result = await response.json();
