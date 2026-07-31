@@ -8,3 +8,11 @@ temp_segments/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Decrypted / Test output files
+decrypted_*.m3u8
+player.js
+
+# Downloaded files
+*.ts
+*.mp4

@@ -13,6 +13,16 @@ import threading
 import ssl
 import requests
 import urllib3
+import uuid
+import subprocess
+
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import unpad
+
+try:
+    import extractor
+except ImportError:
+    extractor = None
 
 # Disable insecure warnings
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -33,8 +43,13 @@ download_state = {
     "eta": 0.0,
     "error_message": "",
     "output_file": "",
-    "log": []
+    "log": [],
+    "current_job": None,
+    "queue": []
 }
+
+# Queue system
+download_queue = [] # List of job dicts
 
 state_lock = threading.Lock()
 pause_lock = threading.Lock()
@@ -42,69 +57,185 @@ global_pause_until = 0.0
 cancel_flag = threading.Event()
 active_executor = None
 
+queue_event = threading.Event()
+
 def add_log(message):
     with state_lock:
         timestamp = time.strftime("[%H:%M:%S]")
         log_line = f"{timestamp} {message}"
         download_state["log"].append(log_line)
-        # Keep logs at a reasonable length
         if len(download_state["log"]) > 100:
             download_state["log"].pop(0)
         print(log_line)
 
-def parse_m3u8(playlist_url):
-    parsed_playlist = urllib.parse.urlparse(playlist_url)
-    referer = f"{parsed_playlist.scheme}://{parsed_playlist.netloc}/"
-    headers = {
+def get_session(headers_dict=None, cookies_str=None, referer=None):
+    session = requests.Session()
+    default_headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Referer': referer,
-        'Accept': '*/*'
+        'Accept': '*/*',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'Connection': 'keep-alive'
     }
-    response = requests.get(playlist_url, headers=headers, verify=False, timeout=30)
-    response.raise_for_status()
-    content = response.text
+    if referer:
+        default_headers['Referer'] = referer
     
-    base_dir_url = playlist_url.rsplit('/', 1)[0] + '/'
-    base_domain_url = f"{parsed_playlist.scheme}://{parsed_playlist.netloc}"
+    session.headers.update(default_headers)
     
-    segments = []
+    if headers_dict:
+        session.headers.update(headers_dict)
+        
+    if cookies_str:
+        session.headers.update({'Cookie': cookies_str})
+        
+    return session
+
+def parse_m3u8(playlist_url, headers=None, cookies=None, referer=None):
+    if os.path.exists(playlist_url):
+        with open(playlist_url, 'r', encoding='utf-8') as f:
+            content = f.read()
+        base_dir_url = ""
+        base_domain_url = ""
+    else:
+        parsed_playlist = urllib.parse.urlparse(playlist_url)
+        if not referer:
+            referer = f"{parsed_playlist.scheme}://{parsed_playlist.netloc}/"
+            
+        session = get_session(headers, cookies, referer)
+        
+        response = session.get(playlist_url, verify=False, timeout=30)
+        response.raise_for_status()
+        content = response.text
+        
+        base_dir_url = playlist_url.rsplit('/', 1)[0] + '/'
+        base_domain_url = f"{parsed_playlist.scheme}://{parsed_playlist.netloc}"
+    
     lines = content.splitlines()
+    
+    result = {
+        'type': 'media',
+        'qualities': [],
+        'segments': [],
+        'encryption': None,
+        'total_duration': 0.0
+    }
+    
+    # Check if master playlist
+    is_master = False
+    for line in lines:
+        if line.startswith("#EXT-X-STREAM-INF"):
+            is_master = True
+            break
+            
+    if is_master:
+        result['type'] = 'master'
+        current_quality = {}
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("#EXT-X-STREAM-INF"):
+                attrs = line.split(":", 1)[1]
+                attr_dict = {}
+                for attr in attrs.split(","):
+                    if "=" in attr:
+                        k, v = attr.split("=", 1)
+                        attr_dict[k.strip()] = v.strip('"')
+                
+                res = attr_dict.get("RESOLUTION", "Unknown")
+                bw = int(attr_dict.get("BANDWIDTH", 0))
+                current_quality = {
+                    'resolution': res,
+                    'bandwidth': bw,
+                    'label': res
+                }
+            elif not line.startswith("#"):
+                # URL
+                if line.startswith("http://") or line.startswith("https://"):
+                    url = line
+                elif line.startswith("/"):
+                    url = base_domain_url + line
+                else:
+                    url = base_dir_url + line
+                
+                current_quality['url'] = url
+                result['qualities'].append(current_quality)
+                current_quality = {}
+        
+        # Sort qualities by bandwidth
+        result['qualities'].sort(key=lambda x: x.get('bandwidth', 0), reverse=True)
+        return result
+        
+    # Media playlist parsing
     for line in lines:
         line = line.strip()
         if not line:
             continue
-        if line.startswith("#"):
-            continue
-        
-        # Resolve segment URL
-        if line.startswith("http://") or line.startswith("https://"):
-            segment_url = line
-        elif line.startswith("/"):
-            segment_url = base_domain_url + line
-        else:
-            segment_url = base_dir_url + line
             
-        segments.append(segment_url)
-    return segments
+        if line.startswith("#EXT-X-KEY"):
+            attrs = line.split(":", 1)[1]
+            attr_dict = {}
+            # simple parse
+            parts = attrs.split(",")
+            for p in parts:
+                if "=" in p:
+                    k, v = p.split("=", 1)
+                    attr_dict[k.strip()] = v.strip('"')
+                    
+            if attr_dict.get("METHOD") == "AES-128":
+                key_url = attr_dict.get("URI")
+                if key_url:
+                    if not (key_url.startswith("http://") or key_url.startswith("https://")):
+                        if key_url.startswith("/"):
+                            key_url = base_domain_url + key_url
+                        else:
+                            key_url = base_dir_url + key_url
+                            
+                result['encryption'] = {
+                    'method': 'AES-128',
+                    'key_url': key_url,
+                    'iv': attr_dict.get("IV")
+                }
+                
+        elif line.startswith("#EXTINF"):
+            try:
+                duration_str = line.split(":", 1)[1].split(",")[0]
+                result['total_duration'] += float(duration_str)
+            except:
+                pass
+                
+        elif not line.startswith("#"):
+            if line.startswith("http://") or line.startswith("https://"):
+                segment_url = line
+            elif line.startswith("/"):
+                segment_url = base_domain_url + line
+            else:
+                segment_url = base_dir_url + line
+                
+            result['segments'].append(segment_url)
+            
+    return result
+
+def decrypt_segment(data, key, iv):
+    cipher = AES.new(key, AES.MODE_CBC, iv)
+    return unpad(cipher.decrypt(data), AES.block_size)
 
 def download_segment(args):
     global global_pause_until
     if cancel_flag.is_set():
         return None, False
         
-    url, index, total_segments, session = args
+    url, index, total_segments, session, encryption = args
     temp_path = os.path.join(TEMP_DIR, f"segment_{index:05d}.ts")
     
     if os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
         return temp_path, True
         
-    max_retries = 25  # High retry limit for unstable servers
+    max_retries = 25
     
     for attempt in range(1, max_retries + 1):
         if cancel_flag.is_set():
             return None, False
             
-        # 1. Check and wait for global pause
         while True:
             if cancel_flag.is_set():
                 return None, False
@@ -116,21 +247,35 @@ def download_segment(args):
             else:
                 break
                 
-        # 2. Add a tiny jitter/pacing to prevent request collision
         time.sleep(0.05)
 
         try:
             response = session.get(url, timeout=30, verify=False)
             if response.status_code == 200:
+                data = response.content
+                
+                # Decrypt if needed
+                if encryption and encryption.get('method') == 'AES-128':
+                    key = encryption.get('key_bytes')
+                    iv_str = encryption.get('iv')
+                    if iv_str:
+                        iv = bytes.fromhex(iv_str.replace('0x', ''))
+                    else:
+                        iv = index.to_bytes(16, byteorder='big')
+                        
+                    try:
+                        data = decrypt_segment(data, key, iv)
+                    except Exception as e:
+                        add_log(f"Lỗi giải mã đoạn {index}: {e}")
+                        return temp_path, False
+                        
                 with open(temp_path, "wb") as f:
-                    f.write(response.content)
+                    f.write(data)
                 return temp_path, True
             
-            # Handle Server Rate Limits/Errors (HTTP 429, 503, 504, 528)
             if response.status_code in [429, 503, 504, 528]:
                 with pause_lock:
                     now = time.time()
-                    # Progressive pause: if we are already close to the end of a pause, double it to 30s
                     pause_duration = 15
                     if global_pause_until > now - 5:
                         pause_duration = 30
@@ -140,14 +285,12 @@ def download_segment(args):
                     add_log(f"Đoạn {index} gặp lỗi HTTP {response.status_code} ({response.reason}). Thử lại lần {attempt}/{max_retries} sau khi tạm dừng {pause_duration} giây...")
                 
                 if attempt == max_retries:
-                    add_log(f"Lỗi tải đoạn {index} (HTTP {response.status_code}): {response.reason}")
                     return temp_path, False
                 time.sleep(min(45, attempt * 3))
             else:
                 if attempt in [3, 6, 12, 18, 24] or attempt == max_retries:
                     add_log(f"Đoạn {index} gặp lỗi HTTP {response.status_code} ({response.reason}). Thử lại lần {attempt}/{max_retries}...")
                 if attempt == max_retries:
-                    add_log(f"Lỗi tải đoạn {index} (HTTP {response.status_code}): {response.reason}")
                     return temp_path, False
                 time.sleep(attempt * 2)
         except Exception as e:
@@ -159,18 +302,217 @@ def download_segment(args):
                 global_pause_until = now + pause_duration
                 
             if attempt in [3, 6, 12, 18, 24] or attempt == max_retries:
-                add_log(f"Đoạn {index} lỗi kết nối/timeout ({type(e).__name__}). Thử lại lần {attempt}/{max_retries} sau khi tạm dừng {pause_duration} giây...")
+                add_log(f"Đoạn {index} lỗi kết nối/timeout. Thử lại lần {attempt}/{max_retries} sau khi tạm dừng {pause_duration} giây...")
             
             if attempt == max_retries:
-                add_log(f"Lỗi tải đoạn {index} sau {max_retries} lần thử: {e}")
                 return temp_path, False
             time.sleep(min(30, attempt * 2))
             
     return temp_path, False
 
+def convert_ts_to_mp4(ts_path, mp4_path):
+    cmd = ['ffmpeg', '-y', '-i', ts_path, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', mp4_path]
+    subprocess.run(cmd, check=True, capture_output=True)
 
-def run_download_thread(url, output_file, threads):
+def cleanup_temp():
+    if os.path.exists(TEMP_DIR):
+        add_log("Đang dọn dẹp thư mục tạm...")
+        try:
+            shutil.rmtree(TEMP_DIR)
+            add_log("Dọn dẹp hoàn tất.")
+        except Exception as e:
+            add_log(f"Lỗi dọn dẹp thư mục tạm: {e}")
+def process_ytdlp_job(job):
+    """Download video using yt-dlp subprocess."""
+    ytdlp_url = job.get('ytdlp_url', job['url'])
+    output_file = job['output_path']
+    
+    with state_lock:
+        download_state["status"] = "downloading"
+        download_state["total_segments"] = 0
+        download_state["completed_segments"] = 0
+        download_state["speed"] = 0.0
+        download_state["eta"] = 0.0
+        download_state["error_message"] = ""
+        download_state["output_file"] = output_file
+        download_state["log"] = []
+        download_state["current_job"] = job
+    
+    job['status'] = 'downloading'
+    add_log(f"Bắt đầu tải bằng yt-dlp: {ytdlp_url[:120]}")
+    
+    # Find yt-dlp
+    import shutil as _shutil
+    ytdlp_cmd = _shutil.which('yt-dlp')
+    if not ytdlp_cmd:
+        # Try python module
+        try:
+            test = subprocess.run(['python', '-m', 'yt_dlp', '--version'], 
+                                capture_output=True, text=True, timeout=10)
+            if test.returncode == 0:
+                ytdlp_cmd = None  # Will use python -m yt_dlp
+        except Exception:
+            pass
+    
+    if not ytdlp_cmd:
+        # Try to install
+        add_log("yt-dlp chưa cài đặt. Đang cài đặt...")
+        try:
+            subprocess.run([sys.executable, '-m', 'pip', 'install', 'yt-dlp'], 
+                         capture_output=True, timeout=120)
+            ytdlp_cmd = _shutil.which('yt-dlp')
+            if not ytdlp_cmd:
+                ytdlp_cmd = None  # Will use python -m
+        except Exception as e:
+            with state_lock:
+                download_state["status"] = "failed"
+                download_state["error_message"] = f"Không thể cài đặt yt-dlp: {e}"
+            add_log(f"Lỗi cài đặt yt-dlp: {e}")
+            job['status'] = 'failed'
+            return
+    
+    # Ensure output directory exists
+    output_dir = os.path.dirname(output_file)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+    
+    # Build yt-dlp command
+    if ytdlp_cmd:
+        cmd = [ytdlp_cmd]
+    else:
+        cmd = [sys.executable, '-m', 'yt_dlp']
+    
+    cmd.extend([
+        '-o', output_file,
+        '--no-playlist',
+        '--no-warnings',
+        '--newline',  # Progress on new lines
+        '--socket-timeout', '30',
+        '--retries', '10',
+        '--fragment-retries', '10',
+        '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    ])
+    
+    # Add referer if available
+    referer = job.get('referer', '')
+    if referer:
+        cmd.extend(['--referer', referer])
+    
+    cmd.append(ytdlp_url)
+    
+    add_log(f"Chạy: {' '.join(cmd[:5])}... {ytdlp_url[:80]}")
+    
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding='utf-8', errors='replace',
+            bufsize=1
+        )
+        
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            
+            # Parse yt-dlp progress
+            if '[download]' in line:
+                # Try to extract percentage
+                import re as _re
+                pct_match = _re.search(r'(\d+\.?\d*)%', line)
+                if pct_match:
+                    pct = float(pct_match.group(1))
+                    with state_lock:
+                        download_state["completed_segments"] = int(pct)
+                        download_state["total_segments"] = 100
+                    
+                    # Extract speed
+                    speed_match = _re.search(r'at\s+(\S+/s)', line)
+                    if speed_match:
+                        with state_lock:
+                            download_state["speed"] = speed_match.group(1)
+                    
+                    # Extract ETA
+                    eta_match = _re.search(r'ETA\s+(\S+)', line)
+                    if eta_match:
+                        with state_lock:
+                            download_state["eta"] = eta_match.group(1)
+                
+                # Log every ~10%
+                if pct_match:
+                    pct = float(pct_match.group(1))
+                    if pct % 10 < 1 or pct > 99:
+                        add_log(f"yt-dlp: {line[:150]}")
+                else:
+                    add_log(f"yt-dlp: {line[:150]}")
+            elif line.startswith('['):
+                add_log(f"yt-dlp: {line[:150]}")
+            
+            # Check cancel
+            if cancel_flag.is_set():
+                proc.kill()
+                add_log("Đã hủy download yt-dlp.")
+                with state_lock:
+                    download_state["status"] = "cancelled"
+                job['status'] = 'cancelled'
+                return
+        
+        proc.wait()
+        
+        if proc.returncode == 0:
+            # Check if file exists
+            if os.path.exists(output_file):
+                size = os.path.getsize(output_file)
+                add_log(f"✓ Download hoàn tất: {output_file} ({size / 1024 / 1024:.1f} MB)")
+            else:
+                # yt-dlp might add extension - find the file
+                import glob
+                base = os.path.splitext(output_file)[0]
+                found = glob.glob(f"{base}.*")
+                if found:
+                    actual_file = found[0]
+                    size = os.path.getsize(actual_file)
+                    add_log(f"✓ Download hoàn tất: {actual_file} ({size / 1024 / 1024:.1f} MB)")
+                    with state_lock:
+                        download_state["output_file"] = actual_file
+                else:
+                    add_log(f"✓ Download hoàn tất (không tìm thấy file output)")
+            
+            with state_lock:
+                download_state["status"] = "completed"
+                download_state["completed_segments"] = 100
+                download_state["total_segments"] = 100
+            job['status'] = 'completed'
+            job['progress_pct'] = 100
+        else:
+            add_log(f"yt-dlp thất bại với exit code {proc.returncode}")
+            with state_lock:
+                download_state["status"] = "failed"
+                download_state["error_message"] = f"yt-dlp thất bại (exit code {proc.returncode})"
+            job['status'] = 'failed'
+            
+    except Exception as e:
+        with state_lock:
+            download_state["status"] = "failed"
+            download_state["error_message"] = f"Lỗi yt-dlp: {e}"
+        add_log(f"Lỗi yt-dlp: {e}")
+        job['status'] = 'failed'
+
+
+def process_job(job):
     global active_executor
+    
+    # Check if this job should use yt-dlp
+    if job.get('use_ytdlp', False):
+        return process_ytdlp_job(job)
+    
+    url = job['url']
+    output_file = job['output_path']
+    threads = job.get('threads', 10)
+    headers = job.get('headers', {})
+    cookies = job.get('cookies', '')
+    referer = job.get('referer', '')
+    convert_to_mp4 = job.get('convert_to_mp4', False)
+    resume = job.get('resume', False)
     
     with state_lock:
         download_state["status"] = "fetching"
@@ -181,18 +523,33 @@ def run_download_thread(url, output_file, threads):
         download_state["error_message"] = ""
         download_state["output_file"] = output_file
         download_state["log"] = []
+        download_state["current_job"] = job
+    
+    job['status'] = 'downloading'
     
     add_log(f"Bắt đầu phân tích danh sách phát: {url}")
     
     try:
-        segments = parse_m3u8(url)
+        m3u8_data = parse_m3u8(url, headers, cookies, referer)
+        if m3u8_data['type'] == 'master':
+            if m3u8_data['qualities']:
+                url = m3u8_data['qualities'][0]['url']
+                add_log(f"Master playlist detected. Auto-selecting highest quality: {m3u8_data['qualities'][0].get('label', 'Unknown')}")
+                m3u8_data = parse_m3u8(url, headers, cookies, referer)
+            else:
+                raise Exception("Master playlist contains no qualities")
+                
     except Exception as e:
         with state_lock:
             download_state["status"] = "failed"
             download_state["error_message"] = f"Không thể lấy file M3U8: {e}"
         add_log(f"Thất bại: Không thể lấy file M3U8. {e}")
+        job['status'] = 'failed'
         return
         
+    segments = m3u8_data['segments']
+    encryption = m3u8_data['encryption']
+    
     total = len(segments)
     with state_lock:
         download_state["total_segments"] = total
@@ -200,41 +557,45 @@ def run_download_thread(url, output_file, threads):
     
     add_log(f"Tìm thấy {total} phân đoạn để tải xuống.")
     
-    # Create temp dir
     if not os.path.exists(TEMP_DIR):
         os.makedirs(TEMP_DIR, exist_ok=True)
-    else:
-        # Clean existing segments in temp
+    elif not resume:
         for f in os.listdir(TEMP_DIR):
             if f.startswith("segment_"):
                 try:
                     os.remove(os.path.join(TEMP_DIR, f))
                 except:
                     pass
-
-    # Create the HTTP session with connection pooling
-    from requests.adapters import HTTPAdapter
+    
     parsed_playlist = urllib.parse.urlparse(url)
-    referer = f"{parsed_playlist.scheme}://{parsed_playlist.netloc}/"
+    if not referer:
+        referer = f"{parsed_playlist.scheme}://{parsed_playlist.netloc}/"
+        
+    session = get_session(headers, cookies, referer)
     
-    session = requests.Session()
-    session.headers.update({
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Referer': referer,
-        'Accept': '*/*',
-        'Accept-Encoding': 'gzip, deflate, br',
-        'Connection': 'keep-alive'
-    })
-    
-    # Configure pool size matching the thread count
+    from requests.adapters import HTTPAdapter
     max_workers = max(1, min(threads, 32))
     pool_size = max(15, max_workers)
     adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
 
+    if encryption and encryption.get('method') == 'AES-128':
+        add_log("Phát hiện mã hóa AES-128. Đang tải key...")
+        try:
+            key_resp = session.get(encryption['key_url'], verify=False, timeout=30)
+            key_resp.raise_for_status()
+            encryption['key_bytes'] = key_resp.content
+        except Exception as e:
+            with state_lock:
+                download_state["status"] = "failed"
+                download_state["error_message"] = f"Lỗi tải encryption key: {e}"
+            add_log(f"Lỗi tải encryption key: {e}")
+            job['status'] = 'failed'
+            return
+
     try:
-        download_args = [(seg_url, i, total, session) for i, seg_url in enumerate(segments)]
+        download_args = [(seg_url, i, total, session, encryption) for i, seg_url in enumerate(segments)]
         
         completed = 0
         failed_indices = []
@@ -260,10 +621,12 @@ def run_download_thread(url, output_file, threads):
                     add_log(f"Lỗi tải đoạn {index}: {exc}")
                     failed_indices.append(index)
                     
-                # Update speed and ETA
                 elapsed = time.time() - start_time
                 speed = completed / elapsed if elapsed > 0 else 0
                 eta = (total - completed) / speed if speed > 0 else 0
+                
+                pct = (completed / total * 100) if total > 0 else 0
+                job['progress_pct'] = pct
                 
                 with state_lock:
                     download_state["completed_segments"] = completed
@@ -271,22 +634,22 @@ def run_download_thread(url, output_file, threads):
                     download_state["eta"] = int(eta)
                     
                 if completed % 25 == 0 or completed == total:
-                    add_log(f"Đã tải {completed}/{total} phân đoạn ({completed/total*100:.1f}%) | Tốc độ: {speed:.1f} seg/s")
+                    add_log(f"Đã tải {completed}/{total} phân đoạn ({pct:.1f}%) | Tốc độ: {speed:.1f} seg/s")
 
         if cancel_flag.is_set():
             with state_lock:
                 download_state["status"] = "cancelled"
             add_log("Tải xuống đã bị hủy bởi người dùng.")
-            cleanup_temp()
+            job['status'] = 'cancelled'
+            if not resume:
+                cleanup_temp()
             return
 
-        # Retry failed segments
         if failed_indices:
             add_log(f"Đang tải lại {len(failed_indices)} phân đoạn bị lỗi...")
             retry_args = [download_args[i] for i in failed_indices]
             failed_indices = []
             
-            # Retry sequentially (1 worker) to prevent any rate limit trigger on failed segments
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
                 futures = {executor.submit(download_segment, arg): arg for arg in retry_args}
                 for future in concurrent.futures.as_completed(futures):
@@ -300,6 +663,8 @@ def run_download_thread(url, output_file, threads):
                             completed += 1
                             with state_lock:
                                 download_state["completed_segments"] = completed
+                                pct = (completed / total * 100) if total > 0 else 0
+                                job['progress_pct'] = pct
                         else:
                             failed_indices.append(index)
                     except Exception as exc:
@@ -309,7 +674,9 @@ def run_download_thread(url, output_file, threads):
                 with state_lock:
                     download_state["status"] = "cancelled"
                 add_log("Tải xuống đã bị hủy bởi người dùng.")
-                cleanup_temp()
+                job['status'] = 'cancelled'
+                if not resume:
+                    cleanup_temp()
                 return
                 
         if failed_indices:
@@ -320,7 +687,6 @@ def run_download_thread(url, output_file, threads):
         add_log("Đang tiến hành ghép các phân đoạn thành video hoàn chỉnh...")
         
         try:
-            # Make sure output directory exists
             out_dir = os.path.dirname(output_file)
             if out_dir and not os.path.exists(out_dir):
                 os.makedirs(out_dir, exist_ok=True)
@@ -328,39 +694,75 @@ def run_download_thread(url, output_file, threads):
             segment_files = [f for f in os.listdir(TEMP_DIR) if f.startswith("segment_") and f.endswith(".ts")]
             segment_files.sort()
             
-            with open(output_file, "wb") as outfile:
+            ts_output = output_file
+            if convert_to_mp4 and not output_file.lower().endswith('.ts'):
+                ts_output = output_file + '.ts'
+                
+            with open(ts_output, "wb") as outfile:
                 for filename in segment_files:
                     file_path = os.path.join(TEMP_DIR, filename)
                     with open(file_path, "rb") as infile:
                         shutil.copyfileobj(infile, outfile)
+                        
+            if convert_to_mp4:
+                add_log("Đang chuyển đổi sang định dạng MP4 bằng FFmpeg...")
+                try:
+                    mp4_output = output_file
+                    if output_file.lower().endswith('.ts'):
+                        mp4_output = output_file[:-3] + '.mp4'
+                    convert_ts_to_mp4(ts_output, mp4_output)
+                    if os.path.exists(mp4_output) and os.path.exists(ts_output):
+                        os.remove(ts_output)
+                    add_log(f"Đã chuyển đổi thành công: {mp4_output}")
+                    output_file = mp4_output
+                except Exception as e:
+                    add_log(f"Lỗi chuyển đổi bằng FFmpeg: {e}")
                         
             total_size_mb = os.path.getsize(output_file) / (1024 * 1024)
             add_log(f"Hoàn thành ghép file: {output_file} ({total_size_mb:.2f} MB)")
             
             with state_lock:
                 download_state["status"] = "completed"
+            job['status'] = 'completed'
+            job['progress_pct'] = 100
         except Exception as e:
             with state_lock:
                 download_state["status"] = "failed"
                 download_state["error_message"] = f"Lỗi ghép file: {e}"
             add_log(f"Lỗi ghép file: {e}")
+            job['status'] = 'failed'
             
     finally:
         session.close()
         cleanup_temp()
 
-def cleanup_temp():
-    if os.path.exists(TEMP_DIR):
-        add_log("Đang dọn dẹp thư mục tạm...")
-        try:
-            shutil.rmtree(TEMP_DIR)
-            add_log("Dọn dẹp hoàn tất.")
-        except Exception as e:
-            add_log(f"Lỗi dọn dẹp thư mục tạm: {e}")
+def queue_worker():
+    while True:
+        queue_event.wait()
+        
+        job_to_run = None
+        with state_lock:
+            for job in download_queue:
+                if job['status'] == 'queued':
+                    job_to_run = job
+                    break
+            
+            if not job_to_run:
+                queue_event.clear()
+                
+        if job_to_run:
+            cancel_flag.clear()
+            process_job(job_to_run)
+            
+            with state_lock:
+                download_state['current_job'] = None
+
+queue_thread = threading.Thread(target=queue_worker, daemon=True)
+queue_thread.start()
+
 
 class DownloaderHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
-        # Suppress command line logging to keep terminal clean
         pass
         
     def do_GET(self):
@@ -374,7 +776,19 @@ class DownloaderHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/static/app.js":
             self.serve_file(os.path.join(SCRATCH_DIR, "static", "app.js"), "application/javascript")
         elif path == "/api/progress":
-            self.send_json_response(download_state)
+            with state_lock:
+                res = download_state.copy()
+                res['queue'] = download_queue
+            self.send_json_response(res)
+        elif path == "/api/queue":
+            with state_lock:
+                self.send_json_response({"jobs": download_queue})
+        elif path == "/api/check_ffmpeg":
+            ffmpeg_path = shutil.which('ffmpeg')
+            self.send_json_response({
+                "available": ffmpeg_path is not None,
+                "path": ffmpeg_path
+            })
         else:
             self.send_error(404, "Not Found")
             
@@ -382,31 +796,125 @@ class DownloaderHandler(http.server.BaseHTTPRequestHandler):
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
         
-        if path == "/api/download":
-            content_length = int(self.headers['Content-Length'])
+        try:
+            content_length = int(self.headers.get('Content-Length', 0))
             post_data = self.rfile.read(content_length)
+            data = json.loads(post_data.decode('utf-8')) if post_data else {}
+        except:
+            data = {}
+            
+        if path == "/api/download":
+            url = data.get("url")
+            output_path = data.get("outputPath")
+            
+            if not url or not output_path:
+                self.send_json_response({"success": False, "error": "Thiếu URL hoặc đường dẫn xuất file"}, 400)
+                return
+            
+            job = {
+                'id': str(uuid.uuid4()),
+                'url': url,
+                'output_path': output_path,
+                'threads': int(data.get("threads", 10)),
+                'headers': data.get("headers", {}),
+                'cookies': data.get("cookies", ""),
+                'referer': data.get("referer", ""),
+                'convert_to_mp4': data.get("convertToMp4", False),
+                'resume': data.get("resume", False),
+                'use_ytdlp': data.get("use_ytdlp", False),
+                'ytdlp_url': data.get("ytdlp_url", ""),
+                'status': 'queued',
+                'progress_pct': 0
+            }
+            
+            with state_lock:
+                download_queue.append(job)
+                
+            queue_event.set()
+            
+            self.send_json_response({"success": True, "jobId": job['id']})
+            
+        elif path == "/api/queue/add":
+            url = data.get("url")
+            output_path = data.get("outputPath")
+            
+            if not url or not output_path:
+                self.send_json_response({"success": False, "error": "Thiếu URL hoặc đường dẫn xuất file"}, 400)
+                return
+                
+            job = {
+                'id': str(uuid.uuid4()),
+                'url': url,
+                'output_path': output_path,
+                'threads': int(data.get("threads", 10)),
+                'headers': data.get("headers", {}),
+                'cookies': data.get("cookies", ""),
+                'referer': data.get("referer", ""),
+                'convert_to_mp4': data.get("convertToMp4", False),
+                'resume': data.get("resume", False),
+                'use_ytdlp': data.get("use_ytdlp", False),
+                'ytdlp_url': data.get("ytdlp_url", ""),
+                'status': 'queued',
+                'progress_pct': 0
+            }
+            
+            with state_lock:
+                download_queue.append(job)
+                
+            queue_event.set()
+            self.send_json_response({"success": True, "jobId": job['id']})
+            
+        elif path == "/api/queue/remove":
+            job_id = data.get("jobId")
+            removed = False
+            with state_lock:
+                for job in download_queue:
+                    if job['id'] == job_id:
+                        if job['status'] == 'downloading':
+                            cancel_flag.set()
+                        download_queue.remove(job)
+                        removed = True
+                        break
+                        
+            self.send_json_response({"success": removed})
+
+        elif path == "/api/extract":
+            url = data.get("url")
+            if not url:
+                self.send_json_response({"success": False, "error": "Missing URL"}, 400)
+                return
+            if not extractor:
+                self.send_json_response({"success": False, "error": "Extractor module not found"}, 500)
+                return
+                
             try:
-                data = json.loads(post_data.decode('utf-8'))
-                url = data.get("url")
-                output_path = data.get("outputPath")
-                threads = int(data.get("threads", 10))
+                ext = extractor.M3U8Extractor(callback=add_log)
+                result = ext.extract(url)
+                self.send_json_response(result.to_dict())
+            except Exception as e:
+                self.send_json_response({"success": False, "error": str(e)}, 500)
                 
-                if not url or not output_path:
-                    self.send_json_response({"success": False, "error": "Thiếu URL hoặc đường dẫn xuất file"}, 400)
-                    return
+        elif path == "/api/probe":
+            url = data.get("url")
+            headers = data.get("headers", {})
+            cookies = data.get("cookies", "")
+            referer = data.get("referer", "")
+            
+            if not url:
+                self.send_json_response({"success": False, "error": "Missing URL"}, 400)
+                return
                 
-                with state_lock:
-                    if download_state["status"] in ["fetching", "downloading", "merging"]:
-                        self.send_json_response({"success": False, "error": "Đang có tiến trình tải xuống khác đang chạy"}, 400)
-                        return
-                
-                # Start background download thread
-                cancel_flag.clear()
-                t = threading.Thread(target=run_download_thread, args=(url, output_path, threads))
-                t.daemon = True
-                t.start()
-                
-                self.send_json_response({"success": True})
+            try:
+                m3u8_data = parse_m3u8(url, headers, cookies, referer)
+                self.send_json_response({
+                    "success": True,
+                    "type": m3u8_data['type'],
+                    "qualities": m3u8_data.get('qualities', []),
+                    "segment_count": len(m3u8_data.get('segments', [])),
+                    "has_encryption": m3u8_data.get('encryption') is not None,
+                    "encryption_method": m3u8_data.get('encryption', {}).get('method') if m3u8_data.get('encryption') else None,
+                    "estimated_duration": m3u8_data.get('total_duration', 0)
+                })
             except Exception as e:
                 self.send_json_response({"success": False, "error": str(e)}, 500)
                 
@@ -438,7 +946,6 @@ class DownloaderHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(data).encode('utf-8'))
 
 def main():
-    # Ensure static and templates folder exist
     os.makedirs(os.path.join(SCRATCH_DIR, "templates"), exist_ok=True)
     os.makedirs(os.path.join(SCRATCH_DIR, "static"), exist_ok=True)
     

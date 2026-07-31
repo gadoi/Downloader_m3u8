@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>M3U8 HLS Video Downloader GUI</title>
+    <title>M3U8 Web Downloader</title>
     <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -24,7 +24,7 @@
                 </svg>
                 <h1>Antigravity Downloader</h1>
             </div>
-            <p class="subtitle">Tải xuống video M3U8 chất lượng cao với tốc độ cực nhanh</p>
+            <p class="subtitle">Tải xuống video M3U8 từ mọi trang web với chất lượng cao nhất</p>
         </header>
 
         <!-- Downloader Form -->
@@ -33,44 +33,141 @@
                 <div class="card-header">
                     <h2>Cấu hình tải xuống</h2>
                 </div>
+
+                <div class="tabs-container">
+                    <button type="button" class="tab-btn active" data-target="panel-extract">URL Trang Phim</button>
+                    <button type="button" class="tab-btn" data-target="panel-direct">URL M3U8 Trực tiếp</button>
+                </div>
+
                 <form id="downloadForm" onsubmit="event.preventDefault();">
-                    <div class="input-group">
-                        <label for="m3u8Url">Đường dẫn M3U8 URL</label>
-                        <div class="input-wrapper">
-                            <input type="url" id="m3u8Url" name="url" required placeholder="https://example.com/path/index.m3u8" autocomplete="off">
-                            <span class="focus-border"></span>
+                    
+                    <!-- Tab 1: Extract from page -->
+                    <div id="panel-extract" class="tab-panel active">
+                        <div class="input-group">
+                            <label for="pageUrl">Đường dẫn trang web phim</label>
+                            <div class="input-wrapper with-btn">
+                                <input type="url" id="pageUrl" placeholder="https://motphimchilll.win/phim/..." autocomplete="off">
+                                <button type="button" id="extractBtn" class="btn btn-secondary inline-btn">Trích xuất M3U8</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Tab 2: Direct M3U8 -->
+                    <div id="panel-direct" class="tab-panel">
+                        <div class="input-group">
+                            <label for="m3u8Url">Đường dẫn M3U8 URL</label>
+                            <div class="input-wrapper with-btn">
+                                <input type="url" id="m3u8Url" name="url" placeholder="https://example.com/path/index.m3u8" autocomplete="off">
+                                <button type="button" id="probeBtn" class="btn btn-secondary inline-btn">Phân tích URL</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Probe Info Card (Hidden by default) -->
+                    <div id="probeInfoCard" class="info-card hidden">
+                        <div class="info-item">
+                            <span class="info-label">Loại luồng</span>
+                            <span class="info-value" id="infoType">--</span>
+                        </div>
+                        <div class="info-item">
+                            <span class="info-label">Số phân đoạn</span>
+                            <span class="info-value" id="infoSegments">--</span>
+                        </div>
+                        <div class="info-item">
+                            <span class="info-label">Thời lượng ước tính</span>
+                            <span class="info-value" id="infoDuration">--</span>
+                        </div>
+                        <div class="info-item">
+                            <span class="info-label">Mã hóa</span>
+                            <span class="info-value" id="infoEncryption">--</span>
+                        </div>
+                    </div>
+
+                    <!-- Quality Selector (Hidden by default) -->
+                    <div id="qualitySection" class="input-group hidden">
+                        <label>Chọn chất lượng</label>
+                        <div id="qualityContainer" class="quality-selector">
+                            <!-- Populated dynamically -->
                         </div>
                     </div>
 
                     <div class="input-group">
-                        <label for="outputPath">Đường dẫn xuất file video (.ts)</label>
+                        <label for="outputPath">Đường dẫn xuất file video</label>
                         <div class="input-wrapper">
-                            <input type="text" id="outputPath" name="outputPath" required placeholder="C:\Users\gd\Downloads\video.ts" autocomplete="off">
+                            <input type="text" id="outputPath" name="outputPath" required placeholder="C:\Users\gd\Downloads\video" autocomplete="off">
                             <span class="focus-border"></span>
                         </div>
                     </div>
 
-                    <div class="input-group">
-                        <label for="threads">Số luồng tải song song (Threads - Khuyên dùng 2-4 nếu bị giới hạn kết nối 528/503)</label>
-                        <div class="input-wrapper">
-                            <input type="number" id="threads" name="threads" min="1" max="32" value="10" required placeholder="10" autocomplete="off">
-                            <span class="focus-border"></span>
+                    <!-- Advanced Options Toggle -->
+                    <div class="advanced-toggle-wrapper">
+                        <button type="button" id="advancedToggleBtn" class="advanced-toggle">
+                            <span>Tùy chọn nâng cao</span>
+                            <svg class="chevron" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="6 9 12 15 18 9"/>
+                            </svg>
+                        </button>
+                    </div>
+
+                    <!-- Advanced Options Content -->
+                    <div id="advancedContent" class="advanced-content">
+                        <div class="input-group">
+                            <label for="threads">Số luồng tải song song</label>
+                            <div class="input-wrapper">
+                                <input type="number" id="threads" name="threads" min="1" max="32" value="10">
+                            </div>
+                        </div>
+                        
+                        <div class="input-group">
+                            <label for="customHeaders">Headers tùy chỉnh (JSON)</label>
+                            <div class="input-wrapper">
+                                <textarea id="customHeaders" rows="3" placeholder='{"User-Agent": "Mozilla/5.0..."}'></textarea>
+                            </div>
+                        </div>
+
+                        <div class="input-group">
+                            <label for="cookies">Cookies</label>
+                            <div class="input-wrapper">
+                                <input type="text" id="cookies" placeholder="Tùy chọn...">
+                            </div>
+                        </div>
+
+                        <div class="input-group">
+                            <label for="referer">Referer</label>
+                            <div class="input-wrapper">
+                                <input type="text" id="referer" placeholder="Tùy chọn...">
+                            </div>
+                        </div>
+
+                        <div class="checkbox-group">
+                            <label class="checkbox-container">
+                                <input type="checkbox" id="convertToMp4" checked>
+                                <span class="checkmark"></span>
+                                <span class="checkbox-label">Chuyển đổi sang MP4</span>
+                                <span id="ffmpegStatus" class="badge idle ml-2">Đang kiểm tra...</span>
+                            </label>
+                            
+                            <label class="checkbox-container">
+                                <input type="checkbox" id="resumeDownload" checked>
+                                <span class="checkmark"></span>
+                                <span class="checkbox-label">Tiếp tục tải dở (Resume)</span>
+                            </label>
                         </div>
                     </div>
 
                     <div class="button-group">
-                        <button type="button" id="startBtn" class="btn btn-primary">
+                        <button type="button" id="addToQueueBtn" class="btn btn-primary">
                             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="btn-icon">
-                                <polyline points="8 3 12 7 16 3"/>
-                                <path d="M12 7v14"/>
+                                <line x1="12" y1="5" x2="12" y2="19"></line>
+                                <line x1="5" y1="12" x2="19" y2="12"></line>
                             </svg>
-                            <span>Bắt đầu tải</span>
+                            <span>Thêm vào hàng đợi</span>
                         </button>
-                        <button type="button" id="cancelBtn" class="btn btn-danger" disabled>
+                        <button type="button" id="startBtn" class="btn btn-secondary">
                             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="btn-icon">
-                                <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+                                <polygon points="5 3 19 12 5 21 5 3"></polygon>
                             </svg>
-                            <span>Hủy tải</span>
+                            <span>Tải ngay</span>
                         </button>
                     </div>
                 </form>
@@ -79,7 +176,7 @@
             <!-- Progress Monitor -->
             <section id="progressSection" class="progress-card hidden">
                 <div class="card-header">
-                    <h2>Trạng thái tải xuống</h2>
+                    <h2>Đang xử lý: <span id="currentJobName" class="highlight-text">--</span></h2>
                     <span id="statusBadge" class="badge">Sẵn sàng</span>
                 </div>
                 
@@ -96,6 +193,10 @@
                         <span class="stat-label">Thời gian còn lại</span>
                         <span id="timeRemaining" class="stat-value">--:--</span>
                     </div>
+                    <div class="stat-item full-width">
+                        <span class="stat-label">Đường dẫn file</span>
+                        <span id="fileOutputPath" class="stat-value">--</span>
+                    </div>
                 </div>
 
                 <div class="progress-bar-container">
@@ -105,24 +206,38 @@
                     </div>
                     <span id="progressPercent" class="progress-percent">0%</span>
                 </div>
+
+                <div class="button-group" style="margin-top: 1.5rem; justify-content: center;">
+                    <button type="button" id="cancelBtn" class="btn btn-danger" disabled>
+                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="btn-icon">
+                            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+                        </svg>
+                        <span>Hủy tiến trình hiện tại</span>
+                    </button>
+                </div>
+            </section>
+
+            <!-- Queue Panel -->
+            <section id="queueSection" class="queue-card">
+                <div class="card-header">
+                    <h2>Hàng đợi tải xuống</h2>
+                </div>
+                <div id="queueList" class="queue-list">
+                    <div class="empty-queue-msg">Hàng đợi trống</div>
+                </div>
             </section>
 
             <!-- Console Log -->
             <section class="console-card">
                 <div class="card-header">
-                    <h2>Nhật ký tiến trình (Console Logs)</h2>
+                    <h2>Nhật ký tiến trình</h2>
                     <button id="clearLogsBtn" class="btn btn-text">Xóa log</button>
                 </div>
                 <div id="consoleOutput" class="console-output">
-                    <div class="console-line system-msg">[Hệ thống] Sẵn sàng nhận nhiệm vụ...</div>
+                    <div class="console-line system-msg">[Hệ thống] Sẵn sàng...</div>
                 </div>
             </section>
         </main>
-
-        <!-- Footer -->
-        <footer class="app-footer">
-            <p>Phát triển bởi Antigravity AI Studio &copy; 2026</p>
-        </footer>
     </div>
 
     <!-- JS Logic -->
