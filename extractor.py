@@ -78,6 +78,17 @@ class M3U8Extractor:
         errors = []
         embed_urls_found = []  # Collect embed URLs across strategies
         
+        # Pre-fetch page HTML for keyword extraction and reuse
+        self.last_page_html = None
+        if page_url.startswith('http'):
+            try:
+                self.callback("Tải trước trang HTML để phân tích từ khóa...")
+                resp = self.session.get(page_url, timeout=15)
+                if resp.status_code == 200:
+                    self.last_page_html = resp.text
+            except Exception as e:
+                self.callback(f"Không thể tải trước trang HTML: {e}")
+        
         # Strategy 1: Try OPHIM API
         self.callback("Chiến lược 1: Thử trích xuất qua OPHIM API...")
         api_result = self._try_ophim_api(page_url)
@@ -171,21 +182,39 @@ class M3U8Extractor:
             path_parts = [p for p in parsed.path.strip('/').split('/') if p]
             
             slugs_to_try = []
-            for i, part in enumerate(path_parts):
-                if part in ('phim', 'film', 'tap-phim', 'xem-phim') and i + 1 < len(path_parts):
-                    raw_slug = path_parts[i + 1]
-                    slugs_to_try.append(raw_slug)
+            for part in path_parts:
+                if part not in ('movie', 'xem-video', 'phim', 'film', 'tap-phim', 'xem-phim', 'galaxy-play', 'channel', 'tv', 'videos', 'video', 'watch'):
+                    if part.startswith('tap-') or part.startswith('ep-'):
+                        continue
+                    # Strip 24-char hex hash e.g. 6a68523d1ebe9b48b7e55091
+                    clean = re.sub(r'-[a-f0-9]{24}$', '', part, flags=re.IGNORECASE)
+                    # Strip episode suffix e.g. -tap-1-llk
+                    clean = re.sub(r'-(?:tap|ep)-\d+.*$', '', clean, flags=re.IGNORECASE)
+                    # Strip 3-letter/number TV360 noise suffix e.g. -tfq, -fcb, -llk
+                    clean = re.sub(r'-[a-z0-9]{3,}$', '', clean, flags=re.IGNORECASE)
+                    clean = re.sub(r'\.html$', '', clean)
                     
-                    clean_slug = re.sub(r'-(?:tap|ep)-\d+.*$', '', raw_slug, flags=re.IGNORECASE)
-                    clean_slug = re.sub(r'-\d{5,}.*$', '', clean_slug)
-                    if clean_slug not in slugs_to_try:
-                        slugs_to_try.append(clean_slug)
+                    if clean and clean not in slugs_to_try:
+                        slugs_to_try.append(clean)
+                        # English title stripped variant e.g. an-danh-3-taxi-driver-3 -> an-danh-3
+                        c_no_eng = re.sub(r'-(?:taxi-driver|a-bona-fide-killer|season|part).*$', '', clean, flags=re.IGNORECASE)
+                        if c_no_eng and c_no_eng not in slugs_to_try:
+                            slugs_to_try.append(c_no_eng)
             
-            if not slugs_to_try and path_parts:
-                raw_slug = path_parts[-1]
-                clean_slug = re.sub(r'-(?:tap|ep)-\d+.*$', '', raw_slug, flags=re.IGNORECASE)
-                slugs_to_try.extend([raw_slug, clean_slug])
-
+            # Add -phan-X and synonym mappings
+            more_slugs = []
+            for s in list(slugs_to_try):
+                if re.search(r'-\d+$', s):
+                    more_slugs.append(re.sub(r'-(\d+)$', r'-phan-\1', s))
+                elif re.search(r'-phan-\d+$', s):
+                    more_slugs.append(re.sub(r'-phan-(\d+)$', r'-\1', s))
+                    
+                if s == 'sat-thu-noi-tro':
+                    more_slugs.append('vo-toi-la-sat-thu')
+                elif s == 'vo-toi-la-sat-thu':
+                    more_slugs.append('sat-thu-noi-tro')
+                    
+            slugs_to_try.extend(more_slugs)
             slugs_to_try = list(dict.fromkeys([s for s in slugs_to_try if s]))
             
             if not slugs_to_try:
@@ -215,21 +244,158 @@ class M3U8Extractor:
                                 data = resp.json()
                             except json.JSONDecodeError:
                                 continue
-                            m3u8_url = self._extract_m3u8_from_api_response(data, page_url)
-                            if m3u8_url:
-                                result.success = True
-                                result.m3u8_url = m3u8_url
-                                result.method_used = 'api'
-                                result.referer = base_url + '/'
-                                self.callback(f"  ✓ Tìm thấy M3U8 chuẩn qua API: {m3u8_url[:100]}...")
-                                return result
+                            m3u8_or_embed = self._extract_m3u8_from_api_response(data, page_url)
+                            if m3u8_or_embed:
+                                if '.m3u8' in m3u8_or_embed:
+                                    result.success = True
+                                    result.m3u8_url = m3u8_or_embed
+                                    result.method_used = 'api'
+                                    result.referer = base_url + '/'
+                                    self.callback(f"  ✓ Tìm thấy M3U8 chuẩn qua API: {m3u8_or_embed[:100]}...")
+                                    return result
+                                elif 'http' in m3u8_or_embed:
+                                    self.callback(f"  ✓ Tìm thấy Embed URL qua API: {m3u8_or_embed[:100]}...")
+                                    if not hasattr(self, 'api_embed_urls'):
+                                        self.api_embed_urls = []
+                                    if m3u8_or_embed not in self.api_embed_urls:
+                                        self.api_embed_urls.append(m3u8_or_embed)
                     except requests.RequestException:
                         continue
             
+            # Fallback Step: Search public APIs using keywords extracted from page URL
+            self.callback("  Thử tìm kiếm tên phim qua Public Search APIs...")
+            search_keywords = self._extract_search_keywords(page_url)
+            
+            target_origin = getattr(self, 'target_origin_name', '').lower()
+            
+            search_templates = [
+                "https://phimapi.com/v1/api/tim-kiem?keyword={kw}",
+                "https://ophim1.com/v1/api/tim-kiem?keyword={kw}",
+                "https://nguonc.com/api/films/search?keyword={kw}",
+            ]
+            
+            candidate_items = []
+            seen_slugs = set()
+            
+            for kw in search_keywords:
+                kw_enc = urllib.parse.quote(kw)
+                for tmpl in search_templates:
+                    u = tmpl.format(kw=kw_enc)
+                    try:
+                        resp = self.session.get(u, timeout=8)
+                        if resp.status_code == 200:
+                            d = resp.json()
+                            items = d.get('data', {}).get('items', []) or d.get('items', []) or d.get('films', [])
+                            for item in items:
+                                slug = item.get('slug')
+                                if slug and slug not in slugs_to_try and slug not in seen_slugs:
+                                    seen_slugs.add(slug)
+                                    candidate_items.append(item)
+                    except Exception:
+                        pass
+                        
+            if candidate_items:
+                def item_rank(it):
+                    slug = it.get('slug', '')
+                    orig = (it.get('origin_name') or '').lower()
+                    name = (it.get('name') or '').lower()
+                    mtype = it.get('type')
+                    
+                    score = 0
+                    if target_origin and target_origin in orig:
+                        score += 100
+                    if 'god with three eyes' in orig or 'god with three eyes' in name:
+                        score += 80
+                    if mtype == 'hoathinh' or 'hoat-hinh' in slug or 'hoathinh' in slug:
+                        score += 30
+                    return score
+                    
+                candidate_items.sort(key=item_rank, reverse=True)
+                searched_slugs = [it['slug'] for it in candidate_items]
+                
+                self.callback(f"  Thử các slug tìm thấy từ Search: {', '.join(searched_slugs)}")
+                for slug in searched_slugs:
+                    for tmpl in api_templates:
+                        api_url = tmpl.format(slug=slug)
+                        try:
+                            self.callback(f"  Thử API: {api_url}")
+                            resp = self.session.get(api_url, timeout=10)
+                            if resp.status_code == 200:
+                                try:
+                                    data = resp.json()
+                                except json.JSONDecodeError:
+                                    continue
+                                m3u8_or_embed = self._extract_m3u8_from_api_response(data, page_url)
+                                if m3u8_or_embed:
+                                    if '.m3u8' in m3u8_or_embed:
+                                        result.success = True
+                                        result.m3u8_url = m3u8_or_embed
+                                        result.method_used = 'api'
+                                        result.referer = base_url + '/'
+                                        self.callback(f"  ✓ Tìm thấy M3U8 chuẩn qua API Search: {m3u8_or_embed[:100]}...")
+                                        return result
+                                    elif 'http' in m3u8_or_embed:
+                                        self.callback(f"  ✓ Tìm thấy Embed URL qua API Search: {m3u8_or_embed[:100]}...")
+                                        if not hasattr(self, 'api_embed_urls'):
+                                            self.api_embed_urls = []
+                                        if m3u8_or_embed not in self.api_embed_urls:
+                                            self.api_embed_urls.append(m3u8_or_embed)
+                        except requests.RequestException:
+                            continue
+
             result.error = "Không tìm thấy M3U8 qua bất kỳ API endpoint nào"
         except Exception as e:
             result.error = f"Lỗi OPHIM API: {e}"
         return result
+
+    def _extract_search_keywords(self, page_url):
+        """Extract search keywords from page URL for fallback searching on public APIs"""
+        parsed = urllib.parse.urlparse(page_url)
+        path_parts = [p for p in parsed.path.strip('/').split('/') if p]
+        
+        raw_slug = ""
+        for part in path_parts:
+            if part not in ('movie', 'xem-video', 'phim', 'film', 'tap-phim', 'xem-phim', 'galaxy-play', 'channel', 'tv', 'videos', 'video', 'watch'):
+                if not part.startswith('tap-') and not part.startswith('ep-'):
+                    raw_slug = part
+                    break
+                    
+        if not raw_slug:
+            return []
+            
+        clean = re.sub(r'-[a-f0-9]{24}$', '', raw_slug, flags=re.IGNORECASE)
+        clean = re.sub(r'-(?:tap|ep)-\d+.*$', '', clean, flags=re.IGNORECASE)
+        clean = re.sub(r'-(?:tfq|fcb|llk|opt\d+|server\d+|vip\d+)$', '', clean, flags=re.IGNORECASE)
+        clean = re.sub(r'\.html$', '', clean)
+        
+        keywords = []
+        keywords.append(clean.replace('-', ' '))
+        
+        # Extract title from HTML if page was fetched
+        if getattr(self, 'last_page_html', None):
+            title_match = re.search(r'<title[^>]*>([^<]+)</title>', self.last_page_html, re.IGNORECASE)
+            if title_match:
+                t = re.sub(r'\s*[-|]\s*(?:FPT Play|TV360|Xem phim|Motphim|PhimMoi).*$', '', title_match.group(1).strip(), flags=re.IGNORECASE)
+                t = re.sub(r'^(?:Xem phim|Phim)\s+', '', t, flags=re.IGNORECASE)
+                if t and len(t) > 2:
+                    keywords.insert(0, t)
+        
+        eng_match = re.search(r'-(american|fifty|taxi|a-bona|season|part|the|of|in|and|movie|rules|darker|killer|driver).*$', clean, re.IGNORECASE)
+        if eng_match:
+            eng_kw = clean[eng_match.start():].strip('-').replace('-', ' ')
+            vie_kw = clean[:eng_match.start()].strip('-').replace('-', ' ')
+            if eng_kw:
+                keywords.append(eng_kw)
+            if vie_kw:
+                keywords.append(vie_kw)
+                
+        m_num = re.match(r'^(\d+)\s+(.*)$', clean.replace('-', ' '))
+        if m_num:
+            num_map = {'50': 'nam muoi', '100': 'mot tram', '10': 'muoi', '1': 'mot', '2': 'hai', '3': 'ba'}
+            if m_num.group(1) in num_map:
+                keywords.append(f"{num_map[m_num.group(1)]} {m_num.group(2)}")
+                
+        return list(dict.fromkeys([k for k in keywords if k and len(k) > 2]))
     
     def _extract_m3u8_from_api_response(self, data, page_url):
         """Search JSON API response for M3U8 URLs matching the requested episode"""
@@ -282,14 +448,14 @@ class M3U8Extractor:
                         for ep in server_data:
                             if isinstance(ep, dict):
                                 ep_name = ep.get('name', '') or ep.get('slug', '') or ep.get('filename', '')
-                                ep_link = ep.get('link_m3u8', '') or ep.get('link_embed', '') or ''
+                                ep_link = ep.get('link_m3u8', '') or ep.get('link_embed', '') or ep.get('embed', '') or ep.get('file', '') or ''
                                 
                                 ep_num = get_ep_num(ep_name) or (get_ep_num(ep.get('slug')) if ep.get('slug') else None)
                                 
                                 if target_ep and ep_num == target_ep:
                                     if ep_link and ('.m3u8' in ep_link or 'http' in ep_link):
                                         return ep_link
-                                elif not target_ep and ep_link and '.m3u8' in ep_link:
+                                elif not target_ep and ep_link and ('.m3u8' in ep_link or 'http' in ep_link):
                                     return ep_link
         return None
     
@@ -301,10 +467,14 @@ class M3U8Extractor:
         then follow embed URLs to find M3U8"""
         result = ExtractionResult()
         try:
-            self.callback(f"  Tải trang: {page_url}")
-            resp = self.session.get(page_url, timeout=20)
-            resp.raise_for_status()
-            html = resp.text
+            if getattr(self, 'last_page_html', None):
+                html = self.last_page_html
+            else:
+                self.callback(f"  Tải trang: {page_url}")
+                resp = self.session.get(page_url, timeout=20)
+                resp.raise_for_status()
+                html = resp.text
+                self.last_page_html = html
             parsed = urllib.parse.urlparse(page_url)
             base_url = f"{parsed.scheme}://{parsed.netloc}"
             
@@ -316,8 +486,10 @@ class M3U8Extractor:
             ]
             for pattern in m3u8_patterns:
                 matches = re.findall(pattern, html, re.IGNORECASE)
-                if matches:
-                    m3u8_url = matches[0]
+                for m3u8_url in matches:
+                    if any(p in m3u8_url.lower() for p in ['povod_ecs', 'trailer', 'preview', 'demo_5min', 'short_clip']):
+                        self.callback(f"  (Bỏ qua URL xem thử/trailer 5 phút: {m3u8_url[:80]}...)")
+                        continue
                     if not m3u8_url.startswith('http'):
                         m3u8_url = urllib.parse.urljoin(page_url, m3u8_url)
                     result.success = True
@@ -671,13 +843,14 @@ class M3U8Extractor:
                 # APPROACH A: Load embed URLs directly (if available from Strategy 2)
                 # This is MUCH faster and more reliable than loading the full movie page
                 # ===================================================================
-                if embed_urls:
-                    self.callback(f"  Phương pháp A: Tải trực tiếp {len(embed_urls)} embed URL(s)...")
+                all_embed_urls = list(dict.fromkeys(embed_urls + getattr(self, 'api_embed_urls', [])))
+                if all_embed_urls:
+                    self.callback(f"  Phương pháp A: Tải trực tiếp {len(all_embed_urls)} embed URL(s)...")
                     
                     parsed_page = urllib.parse.urlparse(page_url)
                     page_referer = f"{parsed_page.scheme}://{parsed_page.netloc}/"
                     
-                    for embed_url in embed_urls:
+                    for embed_url in all_embed_urls:
                         if m3u8_urls_found:  # Already found, stop
                             break
                             
