@@ -949,19 +949,49 @@ def main():
     os.makedirs(os.path.join(SCRATCH_DIR, "templates"), exist_ok=True)
     os.makedirs(os.path.join(SCRATCH_DIR, "static"), exist_ok=True)
     
-    server_address = ('', PORT)
+    # Check if port is specified in command line args
+    port = PORT
+    if len(sys.argv) > 1:
+        try:
+            port = int(sys.argv[1])
+        except ValueError:
+            pass
+
+    # Try binding to port, if it fails, try alternatives (avoiding reserved ranges)
+    ports_to_try = [port, 8080, 8000, 9000, 12222, 15000]
+    for p in range(12412, 12422):  # Just some extra ports
+        ports_to_try.append(p)
+        
+    httpd = None
+    actual_port = None
+    
+    for p in ports_to_try:
+        try:
+            server_address = ('', p)
+            httpd = socketserver.ThreadingTCPServer(server_address, DownloaderHandler)
+            actual_port = p
+            break
+        except OSError as e:
+            if p == ports_to_try[-1]:
+                print(f"Error starting server: {e}")
+                sys.exit(1)
+            print(f"Port {p} is busy or restricted ({e}). Trying next port...")
+            
+    if not httpd:
+        print("Could not find any available port to bind the server.")
+        sys.exit(1)
+
     try:
-        with socketserver.ThreadingTCPServer(server_address, DownloaderHandler) as httpd:
-            print(f"==================================================")
-            print(f"  M3U8 Downloader GUI is running on:")
-            print(f"  --> http://localhost:{PORT}")
-            print(f"==================================================")
-            print("Press Ctrl+C to stop the server.")
-            httpd.serve_forever()
+        print(f"==================================================")
+        print(f"  M3U8 Downloader GUI is running on:")
+        print(f"  --> http://localhost:{actual_port}")
+        print(f"==================================================")
+        print("Press Ctrl+C to stop the server.")
+        httpd.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down server...")
-    except Exception as e:
-        print(f"Error starting server: {e}")
+    finally:
+        httpd.server_close()
 
 if __name__ == "__main__":
     main()
