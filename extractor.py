@@ -89,6 +89,28 @@ class M3U8Extractor:
             except Exception as e:
                 self.callback(f"Không thể tải trước trang HTML: {e}")
         
+        # Strategy 0: Threads (threads.com / threads.net)
+        parsed_input = urllib.parse.urlparse(page_url)
+        if 'threads.com' in parsed_input.netloc.lower() or 'threads.net' in parsed_input.netloc.lower():
+            self.callback("Chiến lược 0: Phát hiện liên kết Threads — trích xuất video trực tiếp...")
+            threads_result = self._try_threads(page_url)
+            if threads_result.success:
+                return threads_result
+            errors.append(f"Threads: {threads_result.error}")
+            # Fall through directly to Playwright / yt-dlp (skip movie CMS strategies)
+            self.callback("Chiến lược 3: Trích xuất Threads bằng headless browser (Playwright)...")
+            pw_result = self._try_playwright(page_url)
+            if pw_result.success:
+                return pw_result
+            errors.append(f"Playwright: {pw_result.error}")
+            self.callback("Chiến lược 4: Thử trích xuất Threads bằng yt-dlp...")
+            ytdlp_result = self._try_ytdlp(page_url)
+            if ytdlp_result.success:
+                return ytdlp_result
+            errors.append(f"yt-dlp: {ytdlp_result.error}")
+            result.error = "Không thể trích xuất video từ Threads. Chi tiết: " + " | ".join(errors)
+            return result
+
         # Strategy 1: Try OPHIM API
         self.callback("Chiến lược 1: Thử trích xuất qua OPHIM API...")
         api_result = self._try_ophim_api(page_url)
@@ -147,6 +169,12 @@ class M3U8Extractor:
         if not result.success or not result.m3u8_url:
             return result
         
+        # Skip HLS check for direct MP4/video files
+        url_path = urllib.parse.urlparse(result.m3u8_url).path.lower()
+        if any(url_path.endswith(ext) for ext in ('.mp4', '.webm', '.mkv', '.mov')) or result.method_used == 'threads':
+            self.callback("  ✓ Phát hiện liên kết video trực tiếp (MP4) — tải trực tiếp không cần phân tích M3U8")
+            return result
+        
         self.callback("  Kiểm tra định dạng M3U8...")
         fmt = self._check_m3u8_is_standard(result.m3u8_url, result.referer)
         
@@ -171,6 +199,111 @@ class M3U8Extractor:
             self.callback("  ? Không xác định được định dạng M3U8 — thử download trực tiếp")
             return result
     
+    # =========================================================================
+    # Strategy 0: Threads (threads.com / threads.net)
+    # =========================================================================
+    def _try_threads(self, page_url):
+        """Extract direct MP4 video URLs from Threads post pages (threads.com / threads.net)."""
+        import html as html_lib
+        result = ExtractionResult()
+        try:
+            urls_to_try = [page_url]
+            if 'threads.com' in page_url:
+                urls_to_try.append(page_url.replace('threads.com', 'threads.net'))
+            elif 'threads.net' in page_url:
+                urls_to_try.append(page_url.replace('threads.net', 'threads.com'))
+
+            threads_headers = {
+                'User-Agent': self.USER_AGENT,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9,vi;q=0.8',
+                'Sec-Fetch-Dest': 'document',
+                'Sec-Fetch-Mode': 'navigate',
+                'Sec-Fetch-Site': 'none',
+                'Sec-Fetch-User': '?1',
+                'Upgrade-Insecure-Requests': '1',
+            }
+
+            videos = []
+            for idx, target_url in enumerate(urls_to_try):
+                page_html = self.last_page_html if (idx == 0 and getattr(self, 'last_page_html', None)) else None
+                if not page_html:
+                    self.callback(f"  Tải trang Threads: {target_url[:100]}")
+                    resp = self.session.get(target_url, headers=threads_headers, timeout=20, allow_redirects=True)
+                    if resp.status_code == 200:
+                        page_html = resp.text
+                        if idx == 0:
+                            self.last_page_html = page_html
+
+                if not page_html:
+                    continue
+
+                # 1. Check og:video meta tags
+                for pattern in [
+                    r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
+                    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:video(?::url|:secure_url)?["\']',
+                ]:
+                    for m in re.finditer(pattern, page_html, re.IGNORECASE):
+                        videos.append({'url': html_lib.unescape(m.group(1)), 'label': 'OG Video'})
+
+                # 2. Check video_versions JSON in Threads SSR payload
+                for m in re.finditer(r'"video_versions"\s*:\s*(\[[^\]]+\])', page_html):
+                    try:
+                        arr = json.loads(m.group(1))
+                        for item in arr:
+                            if isinstance(item, dict) and item.get('url'):
+                                v_url = item['url'].replace('\\/', '/')
+                                w = item.get('width')
+                                h = item.get('height')
+                                vtype = item.get('type', '')
+                                label = f"{w}x{h}" if (w and h) else (f"Type {vtype}" if vtype else "MP4")
+                                videos.append({
+                                    'url': v_url,
+                                    'label': label,
+                                    'bandwidth': (int(w) * int(h)) if (w and h) else 0,
+                                })
+                    except Exception:
+                        pass
+
+                # 3. Fallback: escaped mp4 URLs in JSON payload
+                for m in re.finditer(r'https?:\\?/\\?/[^"\'\\\s]+?\.mp4[^"\'\\\s]*', page_html):
+                    u = m.group(0).replace('\\/', '/').replace('\\u0026', '&')
+                    videos.append({'url': u, 'label': 'MP4'})
+
+                if videos:
+                    break
+
+            # Deduplicate preserving order
+            seen = set()
+            unique_videos = []
+            for v in videos:
+                if v['url'] not in seen:
+                    seen.add(v['url'])
+                    unique_videos.append(v)
+
+            if unique_videos:
+                result.success = True
+                result.m3u8_url = unique_videos[0]['url']
+                result.method_used = 'threads'
+                result.referer = 'https://www.threads.com/'
+                if len(unique_videos) > 1:
+                    result.qualities = [
+                        {
+                            'url': v['url'],
+                            'resolution': v['label'],
+                            'bandwidth': v.get('bandwidth', len(unique_videos) - i),
+                            'label': f"Video #{i+1} ({v['label']})" if v['label'] == 'MP4' else f"#{i+1} {v['label']}",
+                        }
+                        for i, v in enumerate(unique_videos[:10])
+                    ]
+                self.callback(f"  ✓ Tìm thấy {len(unique_videos)} video MP4 trên Threads!")
+                return result
+
+            result.error = "Không tìm thấy video trong HTML của bài đăng Threads"
+        except Exception as e:
+            result.error = f"Lỗi trích xuất Threads: {e}"
+        return result
+
     # =========================================================================
     # Strategy 1: OPHIM API
     # =========================================================================
@@ -786,10 +919,11 @@ class M3U8Extractor:
                         if not ('eyJo' in url or 'streamc.xyz/eyJ' in url):
                             m3u8_urls_found.append(url)
                             self.callback(f"  ★ Phát hiện M3U8: {url[:150]}")
-                    elif '.mp4' in url and 'blank' not in url and '1s_' not in url:
-                        if any(kw in url for kw in ['video', 'stream', 'media', 'cdn', 'storage', 'hls']):
-                            mp4_urls_found.append(url)
-                            self.callback(f"  ★ Phát hiện MP4: {url[:150]}")
+                    elif ('.mp4' in url or 'video/mp4' in content_type) and 'blank' not in url and '1s_' not in url:
+                        if 'video/mp4' in content_type or any(kw in url for kw in ['video', 'stream', 'media', 'cdn', 'storage', 'hls', 'fbcdn', 'instagram', 'threads']):
+                            if url not in mp4_urls_found:
+                                mp4_urls_found.append(url)
+                                self.callback(f"  ★ Phát hiện MP4: {url[:150]}")
                     elif '.ts' in url and ('seg' in url or 'chunk' in url or 'media' in url or '/hls/' in url):
                         if len(ts_urls_found) < 5:  # Only log first few
                             self.callback(f"  ★ Phát hiện TS segment: {url[:150]}")

@@ -35,8 +35,8 @@
                 </div>
 
                 <div class="tabs-container">
-                    <button type="button" class="tab-btn active" data-target="panel-extract">URL Trang Phim</button>
-                    <button type="button" class="tab-btn" data-target="panel-direct">URL M3U8 Trực tiếp</button>
+                    <button type="button" class="tab-btn active" data-target="panel-extract">URL Trang Phim / Threads</button>
+                    <button type="button" class="tab-btn" data-target="panel-direct">URL M3U8 / MP4 Trực tiếp</button>
                 </div>
 
                 <form id="downloadForm" onsubmit="event.preventDefault();">
@@ -44,20 +44,20 @@
                     <!-- Tab 1: Extract from page -->
                     <div id="panel-extract" class="tab-panel active">
                         <div class="input-group">
-                            <label for="pageUrl">Đường dẫn trang web phim</label>
+                            <label for="pageUrl">Đường dẫn trang web phim hoặc bài đăng Threads</label>
                             <div class="input-wrapper with-btn">
-                                <input type="url" id="pageUrl" placeholder="https://motphimchilll.win/phim/..." autocomplete="off">
-                                <button type="button" id="extractBtn" class="btn btn-secondary inline-btn">Trích xuất M3U8</button>
+                                <input type="url" id="pageUrl" placeholder="https://motphimchilll.win/phim/... hoặc https://www.threads.com/@user/post/..." autocomplete="off">
+                                <button type="button" id="extractBtn" class="btn btn-secondary inline-btn">Trích xuất Video</button>
                             </div>
                         </div>
                     </div>
 
-                    <!-- Tab 2: Direct M3U8 -->
+                    <!-- Tab 2: Direct M3U8 / MP4 -->
                     <div id="panel-direct" class="tab-panel">
                         <div class="input-group">
-                            <label for="m3u8Url">Đường dẫn M3U8 URL</label>
+                            <label for="m3u8Url">Đường dẫn M3U8 hoặc MP4 trực tiếp</label>
                             <div class="input-wrapper with-btn">
-                                <input type="url" id="m3u8Url" name="url" placeholder="https://example.com/path/index.m3u8" autocomplete="off">
+                                <input type="url" id="m3u8Url" name="url" placeholder="https://example.com/path/index.m3u8 hoặc video.mp4" autocomplete="off">
                                 <button type="button" id="probeBtn" class="btn btn-secondary inline-btn">Phân tích URL</button>
                             </div>
                         </div>

@@ -449,7 +449,11 @@ async function checkStatus() {
             segmentsCount.textContent = '0 / 0';
         }
         
-        downloadSpeed.textContent = state.speed ? `${state.speed} seg/s` : '0.0 seg/s';
+        if (typeof state.speed === 'string') {
+            downloadSpeed.textContent = state.speed;
+        } else {
+            downloadSpeed.textContent = state.speed ? `${state.speed} seg/s` : '0.0 seg/s';
+        }
         
         if (state.eta > 0 && isRunning) {
             const minutes = Math.floor(state.eta / 60);

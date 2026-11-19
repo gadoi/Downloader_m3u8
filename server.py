@@ -498,12 +498,171 @@ def process_ytdlp_job(job):
         job['status'] = 'failed'
 
 
+def is_direct_video_url(url, headers=None, cookies=None, referer=None):
+    """Detect whether URL points directly to a video file (MP4/WebM/etc.) rather than an M3U8 playlist."""
+    if not url or os.path.exists(url):
+        return False
+    parsed = urllib.parse.urlparse(url)
+    path_lower = parsed.path.lower()
+    if '.m3u8' in path_lower:
+        return False
+    if any(path_lower.endswith(ext) for ext in ('.mp4', '.webm', '.mkv', '.mov', '.m4v')):
+        return True
+    # Check via HEAD request for CDN video URLs without file extension
+    try:
+        session = get_session(headers, cookies, referer or f"{parsed.scheme}://{parsed.netloc}/")
+        resp = session.head(url, timeout=10, verify=False, allow_redirects=True)
+        ct = resp.headers.get('Content-Type', '').lower()
+        session.close()
+        if ct.startswith('video/') or 'application/octet-stream' in ct:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def process_direct_file_job(job):
+    """Download a direct video file (MP4/WebM/etc.) via HTTP streaming."""
+    url = job['url']
+    output_file = job['output_path']
+    headers = job.get('headers', {})
+    cookies = job.get('cookies', '')
+    referer = job.get('referer', '')
+
+    # Ensure output file has a video extension
+    root, ext = os.path.splitext(output_file)
+    if not ext or ext.lower() == '.ts':
+        output_file = root + '.mp4'
+
+    with state_lock:
+        download_state["status"] = "downloading"
+        download_state["total_segments"] = 100
+        download_state["completed_segments"] = 0
+        download_state["speed"] = "0.0 MB/s"
+        download_state["eta"] = 0
+        download_state["error_message"] = ""
+        download_state["output_file"] = output_file
+        download_state["log"] = []
+        download_state["current_job"] = job
+
+    job['status'] = 'downloading'
+    add_log(f"Bắt đầu tải trực tiếp tệp video: {url[:120]}")
+
+    parsed = urllib.parse.urlparse(url)
+    if not referer:
+        if 'fbcdn.net' in parsed.netloc or 'cdninstagram.com' in parsed.netloc:
+            referer = 'https://www.threads.com/'
+        else:
+            referer = f"{parsed.scheme}://{parsed.netloc}/"
+
+    session = get_session(headers, cookies, referer)
+    try:
+        out_dir = os.path.dirname(output_file)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        resp = session.get(url, stream=True, timeout=60, verify=False, allow_redirects=True)
+        resp.raise_for_status()
+
+        total_bytes = int(resp.headers.get('Content-Length', 0))
+        downloaded_bytes = 0
+        start_time = time.time()
+        last_log_pct = -10
+
+        with state_lock:
+            download_state["total_segments"] = max(1, total_bytes // 1024) if total_bytes > 0 else 100
+
+        with open(output_file, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=1024 * 64):
+                if cancel_flag.is_set():
+                    break
+                if not chunk:
+                    continue
+                f.write(chunk)
+                downloaded_bytes += len(chunk)
+
+                elapsed = time.time() - start_time
+                bps = downloaded_bytes / elapsed if elapsed > 0 else 0
+                mbps = bps / (1024 * 1024)
+
+                if total_bytes > 0:
+                    pct = (downloaded_bytes / total_bytes) * 100
+                    eta = int((total_bytes - downloaded_bytes) / bps) if bps > 0 else 0
+                    completed_val = downloaded_bytes // 1024
+                else:
+                    pct = 0
+                    eta = 0
+                    completed_val = 0
+
+                job['progress_pct'] = pct
+                with state_lock:
+                    download_state["completed_segments"] = completed_val
+                    download_state["speed"] = f"{mbps:.2f} MB/s"
+                    download_state["eta"] = eta
+
+                if total_bytes > 0 and (pct - last_log_pct >= 20 or downloaded_bytes == total_bytes):
+                    last_log_pct = pct
+                    add_log(f"Đã tải {downloaded_bytes / (1024*1024):.2f}/{total_bytes / (1024*1024):.2f} MB ({pct:.1f}%) | Tốc độ: {mbps:.2f} MB/s")
+
+        if cancel_flag.is_set():
+            try:
+                if os.path.exists(output_file):
+                    os.remove(output_file)
+            except Exception:
+                pass
+            with state_lock:
+                download_state["status"] = "cancelled"
+            add_log("Tải xuống đã bị hủy bởi người dùng.")
+            job['status'] = 'cancelled'
+            return
+
+        total_size_mb = os.path.getsize(output_file) / (1024 * 1024)
+        add_log(f"✓ Hoàn thành tải video: {output_file} ({total_size_mb:.2f} MB)")
+        with state_lock:
+            download_state["status"] = "completed"
+            download_state["completed_segments"] = download_state["total_segments"]
+            download_state["output_file"] = output_file
+        job['status'] = 'completed'
+        job['progress_pct'] = 100
+    except Exception as e:
+        with state_lock:
+            download_state["status"] = "failed"
+            download_state["error_message"] = f"Lỗi tải tệp trực tiếp: {e}"
+        add_log(f"Thất bại: Lỗi tải tệp trực tiếp. {e}")
+        job['status'] = 'failed'
+    finally:
+        session.close()
+
+
 def process_job(job):
     global active_executor
     
     # Check if this job should use yt-dlp
     if job.get('use_ytdlp', False):
         return process_ytdlp_job(job)
+
+    # Auto-extract if user submitted a Threads post URL directly
+    raw_url = job.get('url', '')
+    parsed_raw = urllib.parse.urlparse(raw_url)
+    if ('threads.com' in parsed_raw.netloc.lower() or 'threads.net' in parsed_raw.netloc.lower()) and extractor:
+        add_log(f"Phát hiện liên kết Threads, tự động trích xuất video: {raw_url}")
+        ext = extractor.M3U8Extractor(callback=add_log)
+        ext_res = ext.extract(raw_url)
+        if ext_res.success and ext_res.m3u8_url:
+            job['url'] = ext_res.m3u8_url
+            if ext_res.referer and not job.get('referer'):
+                job['referer'] = ext_res.referer
+        else:
+            with state_lock:
+                download_state["status"] = "failed"
+                download_state["error_message"] = ext_res.error or "Không thể trích xuất video từ Threads"
+            add_log(f"Thất bại: {download_state['error_message']}")
+            job['status'] = 'failed'
+            return
+
+    # Check if URL is a direct video file (MP4/WebM/etc.)
+    if is_direct_video_url(job['url'], job.get('headers'), job.get('cookies'), job.get('referer')):
+        return process_direct_file_job(job)
     
     url = job['url']
     output_file = job['output_path']
@@ -905,6 +1064,17 @@ class DownloaderHandler(http.server.BaseHTTPRequestHandler):
                 return
                 
             try:
+                if is_direct_video_url(url, headers, cookies, referer):
+                    self.send_json_response({
+                        "success": True,
+                        "type": "direct_mp4",
+                        "qualities": [],
+                        "segment_count": 1,
+                        "has_encryption": False,
+                        "encryption_method": None,
+                        "estimated_duration": 0
+                    })
+                    return
                 m3u8_data = parse_m3u8(url, headers, cookies, referer)
                 self.send_json_response({
                     "success": True,
