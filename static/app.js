@@ -110,6 +110,15 @@ async function checkFFmpeg() {
 // Extract M3U8 from Page
 let extractedUseYtdlp = false;
 let extractedYtdlpUrl = '';
+let extractedYtdlpFormat = '';
+
+function sanitizeFilename(name) {
+    return name
+        .replace(/[<>:"/\\|?*]+/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+}
 
 extractBtn.addEventListener('click', async () => {
     const url = pageUrlInput.value.trim();
@@ -117,11 +126,12 @@ extractBtn.addEventListener('click', async () => {
     
     extractBtn.disabled = true;
     extractBtn.textContent = 'Đang trích xuất...';
-    appendLog(`[Hệ thống] Đang trích xuất M3U8 từ ${url}...`, 'system');
+    appendLog(`[Hệ thống] Đang trích xuất video từ ${url}...`, 'system');
     
     // Reset yt-dlp state
     extractedUseYtdlp = false;
     extractedYtdlpUrl = '';
+    extractedYtdlpFormat = '';
     
     try {
         const res = await fetch('/api/extract', {
@@ -132,12 +142,22 @@ extractBtn.addEventListener('click', async () => {
         const data = await res.json();
         
         if (data.success) {
-            appendLog(`[Thành công] Tìm thấy M3U8 bằng phương thức: ${data.method_used}`, 'system');
+            appendLog(`[Thành công] Trích xuất thành công bằng phương thức: ${data.method_used}`, 'system');
+            if (data.title) {
+                appendLog(`[Hệ thống] Tiêu đề video: ${data.title}`, 'system');
+                const currentOut = outputPathInput.value.trim();
+                if (!currentOut || currentOut === 'C:\\Users\\gd\\Downloads\\video') {
+                    const safeTitle = sanitizeFilename(data.title);
+                    if (safeTitle) {
+                        outputPathInput.value = `C:\\Users\\gd\\Downloads\\${safeTitle}.mp4`;
+                    }
+                }
+            }
             m3u8UrlInput.value = data.m3u8_url;
             currentSelectedM3u8Url = data.m3u8_url;
             
             if (data.referer) refererInput.value = data.referer;
-            if (data.extra_headers) {
+            if (data.extra_headers && Object.keys(data.extra_headers).length > 0) {
                 try { customHeadersInput.value = JSON.stringify(data.extra_headers, null, 2); } catch (e) {}
             }
             
@@ -145,7 +165,11 @@ extractBtn.addEventListener('click', async () => {
             if (data.use_ytdlp) {
                 extractedUseYtdlp = true;
                 extractedYtdlpUrl = data.ytdlp_url || url;
-                appendLog(`[Hệ thống] ⚠ Video dùng mã hóa custom — sẽ tải bằng yt-dlp`, 'system');
+                if (data.method_used === 'bilibili_ytdlp') {
+                    appendLog(`[Hệ thống] Video BiliBili (DASH) — sẽ tải & ghép hình + tiếng MP4 bằng yt-dlp + FFmpeg`, 'system');
+                } else {
+                    appendLog(`[Hệ thống] ⚠ Video sẽ được tải bằng yt-dlp`, 'system');
+                }
                 appendLog(`[Hệ thống] Bấm "Tải ngay" để bắt đầu download qua yt-dlp`, 'system');
             }
             
@@ -166,7 +190,7 @@ extractBtn.addEventListener('click', async () => {
         appendLog(`[Lỗi] Kết nối thất bại: ${e.message}`, 'error');
     } finally {
         extractBtn.disabled = false;
-        extractBtn.textContent = 'Trích xuất M3U8';
+        extractBtn.textContent = 'Trích xuất Video';
     }
 });
 
@@ -235,13 +259,17 @@ function renderQualities(qualities) {
         pill.className = `quality-pill ${index === 0 ? 'selected' : ''}`;
         pill.textContent = q.label || q.resolution || `${Math.round(q.bandwidth/1024)}kbps`;
         
-        if (index === 0) currentSelectedM3u8Url = q.url;
+        if (index === 0) {
+            currentSelectedM3u8Url = q.url;
+            if (q.format_id) extractedYtdlpFormat = q.format_id;
+        }
         
         pill.addEventListener('click', () => {
             document.querySelectorAll('.quality-pill').forEach(p => p.classList.remove('selected'));
             pill.classList.add('selected');
             currentSelectedM3u8Url = q.url;
             m3u8UrlInput.value = q.url;
+            if (q.format_id) extractedYtdlpFormat = q.format_id;
             appendLog(`[Hệ thống] Đã chọn chất lượng: ${pill.textContent}`, 'system');
         });
         
@@ -274,7 +302,7 @@ function getPayload() {
     }
     
     return { url, outputPath, threads, headers, cookies, referer, convertToMp4, resume,
-             use_ytdlp: extractedUseYtdlp, ytdlp_url: extractedYtdlpUrl };
+             use_ytdlp: extractedUseYtdlp, ytdlp_url: extractedYtdlpUrl, ytdlp_format: extractedYtdlpFormat };
 }
 
 // Queue Job
@@ -455,7 +483,9 @@ async function checkStatus() {
             downloadSpeed.textContent = state.speed ? `${state.speed} seg/s` : '0.0 seg/s';
         }
         
-        if (state.eta > 0 && isRunning) {
+        if (typeof state.eta === 'string' && state.eta.trim() && isRunning) {
+            timeRemaining.textContent = state.eta;
+        } else if (typeof state.eta === 'number' && state.eta > 0 && isRunning) {
             const minutes = Math.floor(state.eta / 60);
             const seconds = state.eta % 60;
             timeRemaining.textContent = `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;

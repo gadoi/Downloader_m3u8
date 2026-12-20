@@ -323,16 +323,19 @@ def cleanup_temp():
         except Exception as e:
             add_log(f"Lỗi dọn dẹp thư mục tạm: {e}")
 def process_ytdlp_job(job):
-    """Download video using yt-dlp subprocess."""
-    ytdlp_url = job.get('ytdlp_url', job['url'])
+    """Download video using yt-dlp subprocess (supports DASH video+audio merging via FFmpeg)."""
+    ytdlp_url = job.get('ytdlp_url') or job['url']
     output_file = job['output_path']
+    root, ext = os.path.splitext(output_file)
+    if not ext or ext.lower() == '.ts':
+        output_file = root + '.mp4'
     
     with state_lock:
         download_state["status"] = "downloading"
-        download_state["total_segments"] = 0
+        download_state["total_segments"] = 100
         download_state["completed_segments"] = 0
         download_state["speed"] = 0.0
-        download_state["eta"] = 0.0
+        download_state["eta"] = ""
         download_state["error_message"] = ""
         download_state["output_file"] = output_file
         download_state["log"] = []
@@ -382,7 +385,10 @@ def process_ytdlp_job(job):
     else:
         cmd = [sys.executable, '-m', 'yt_dlp']
     
+    ytdlp_format = job.get('ytdlp_format') or 'bestvideo[vcodec^=avc]+bestaudio/bestvideo+bestaudio/best'
     cmd.extend([
+        '-f', ytdlp_format,
+        '--merge-output-format', 'mp4',
         '-o', output_file,
         '--no-playlist',
         '--no-warnings',
@@ -398,9 +404,14 @@ def process_ytdlp_job(job):
     if referer:
         cmd.extend(['--referer', referer])
     
+    # Add cookies if provided in advanced options (unlocks higher qualities on BiliBili)
+    cookies_str = job.get('cookies', '').strip()
+    if cookies_str:
+        cmd.extend(['--add-header', f'Cookie:{cookies_str}'])
+    
     cmd.append(ytdlp_url)
     
-    add_log(f"Chạy: {' '.join(cmd[:5])}... {ytdlp_url[:80]}")
+    add_log(f"Chạy yt-dlp (format={ytdlp_format}): {ytdlp_url[:80]}")
     
     try:
         proc = subprocess.Popen(
@@ -421,6 +432,7 @@ def process_ytdlp_job(job):
                 pct_match = _re.search(r'(\d+\.?\d*)%', line)
                 if pct_match:
                     pct = float(pct_match.group(1))
+                    job['progress_pct'] = pct
                     with state_lock:
                         download_state["completed_segments"] = int(pct)
                         download_state["total_segments"] = 100
@@ -444,6 +456,10 @@ def process_ytdlp_job(job):
                         add_log(f"yt-dlp: {line[:150]}")
                 else:
                     add_log(f"yt-dlp: {line[:150]}")
+            elif '[Merger]' in line:
+                with state_lock:
+                    download_state["status"] = "merging"
+                add_log(f"yt-dlp: {line[:150]}")
             elif line.startswith('['):
                 add_log(f"yt-dlp: {line[:150]}")
             
@@ -641,10 +657,19 @@ def process_job(job):
     if job.get('use_ytdlp', False):
         return process_ytdlp_job(job)
 
-    # Auto-extract if user submitted a Threads post URL directly
+    # Auto-route BiliBili URLs directly to yt-dlp (DASH video+audio merge)
     raw_url = job.get('url', '')
     parsed_raw = urllib.parse.urlparse(raw_url)
-    if ('threads.com' in parsed_raw.netloc.lower() or 'threads.net' in parsed_raw.netloc.lower()) and extractor:
+    netloc_raw = parsed_raw.netloc.lower()
+    if any(domain in netloc_raw for domain in ('bilibili.tv', 'bilibili.com', 'b23.tv')):
+        job['use_ytdlp'] = True
+        job['ytdlp_url'] = raw_url
+        if not job.get('referer'):
+            job['referer'] = f"{parsed_raw.scheme}://{parsed_raw.netloc}/"
+        return process_ytdlp_job(job)
+
+    # Auto-extract if user submitted a Threads post URL directly
+    if ('threads.com' in netloc_raw or 'threads.net' in netloc_raw) and extractor:
         add_log(f"Phát hiện liên kết Threads, tự động trích xuất video: {raw_url}")
         ext = extractor.M3U8Extractor(callback=add_log)
         ext_res = ext.extract(raw_url)
@@ -982,6 +1007,7 @@ class DownloaderHandler(http.server.BaseHTTPRequestHandler):
                 'resume': data.get("resume", False),
                 'use_ytdlp': data.get("use_ytdlp", False),
                 'ytdlp_url': data.get("ytdlp_url", ""),
+                'ytdlp_format': data.get("ytdlp_format", ""),
                 'status': 'queued',
                 'progress_pct': 0
             }
@@ -1013,6 +1039,7 @@ class DownloaderHandler(http.server.BaseHTTPRequestHandler):
                 'resume': data.get("resume", False),
                 'use_ytdlp': data.get("use_ytdlp", False),
                 'ytdlp_url': data.get("ytdlp_url", ""),
+                'ytdlp_format': data.get("ytdlp_format", ""),
                 'status': 'queued',
                 'progress_pct': 0
             }

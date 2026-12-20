@@ -38,6 +38,7 @@ class ExtractionResult:
         self.use_ytdlp = False  # If True, server should use yt-dlp for download instead of HLS
         self.ytdlp_url = ""     # The URL to pass to yt-dlp (page or embed URL)
         self.is_custom_encrypted = False  # M3U8 uses non-standard encryption
+        self.title = ""         # Extracted video title (for UI filename suggestion)
 
     def to_dict(self):
         return {
@@ -52,7 +53,8 @@ class ExtractionResult:
             "all_m3u8_urls": self.all_m3u8_urls,
             "use_ytdlp": self.use_ytdlp,
             "ytdlp_url": self.ytdlp_url,
-            "is_custom_encrypted": self.is_custom_encrypted
+            "is_custom_encrypted": self.is_custom_encrypted,
+            "title": self.title
         }
 
 
@@ -91,7 +93,8 @@ class M3U8Extractor:
         
         # Strategy 0: Threads (threads.com / threads.net)
         parsed_input = urllib.parse.urlparse(page_url)
-        if 'threads.com' in parsed_input.netloc.lower() or 'threads.net' in parsed_input.netloc.lower():
+        netloc_lower = parsed_input.netloc.lower()
+        if 'threads.com' in netloc_lower or 'threads.net' in netloc_lower:
             self.callback("Chiến lược 0: Phát hiện liên kết Threads — trích xuất video trực tiếp...")
             threads_result = self._try_threads(page_url)
             if threads_result.success:
@@ -109,6 +112,16 @@ class M3U8Extractor:
                 return ytdlp_result
             errors.append(f"yt-dlp: {ytdlp_result.error}")
             result.error = "Không thể trích xuất video từ Threads. Chi tiết: " + " | ".join(errors)
+            return result
+
+        # Strategy 0B: BiliBili (bilibili.tv / bilibili.com / b23.tv)
+        if any(domain in netloc_lower for domain in ('bilibili.tv', 'bilibili.com', 'b23.tv')):
+            self.callback("Chiến lược 0B: Phát hiện liên kết BiliBili — trích xuất luồng DASH qua yt-dlp...")
+            bili_result = self._try_bilibili(page_url)
+            if bili_result.success:
+                return bili_result
+            errors.append(f"BiliBili: {bili_result.error}")
+            result.error = "Không thể trích xuất video từ BiliBili. Chi tiết: " + " | ".join(errors)
             return result
 
         # Strategy 1: Try OPHIM API
@@ -1315,30 +1328,35 @@ class M3U8Extractor:
                     # If formats list available, check for downloadable format
                     formats = info.get('formats', [])
                     if formats:
-                        # Prefer m3u8 > mp4 > others
+                        # Prefer m3u8 > combined mp4 (must have both video and audio) > yt-dlp DASH merge
                         for fmt in reversed(formats):
                             fmt_url = fmt.get('url', '')
                             fmt_ext = fmt.get('ext', '')
+                            vcodec = fmt.get('vcodec') or 'none'
+                            acodec = fmt.get('acodec') or 'none'
                             if '.m3u8' in fmt_url:
                                 result.success = True
                                 result.m3u8_url = fmt_url
                                 result.method_used = 'ytdlp'
+                                result.title = title
                                 self.callback(f"  ✓ yt-dlp format M3U8: {fmt_url[:120]}")
                                 return result
-                            elif fmt_ext == 'mp4' and fmt_url:
+                            elif fmt_ext == 'mp4' and fmt_url and vcodec != 'none' and acodec != 'none':
                                 result.success = True
                                 result.m3u8_url = fmt_url
                                 result.method_used = 'ytdlp'
+                                result.title = title
                                 self.callback(f"  ✓ yt-dlp format MP4: {fmt_url[:120]}")
                                 return result
                         
-                        # No direct downloadable URL found, mark for yt-dlp download
+                        # Separate DASH video/audio streams or non-direct URL: use yt-dlp + FFmpeg merge
                         result.success = True
                         result.use_ytdlp = True
                         result.ytdlp_url = url
                         result.method_used = 'ytdlp'
-                        result.m3u8_url = url  # placeholder
-                        self.callback(f"  ✓ yt-dlp có thể download video này ({len(formats)} formats)")
+                        result.m3u8_url = url
+                        result.title = title
+                        self.callback(f"  ✓ yt-dlp có thể download & ghép video này ({len(formats)} formats)")
                         return result
                 else:
                     stderr = proc.stderr.strip()[:200] if proc.stderr else ''
@@ -1353,6 +1371,109 @@ class M3U8Extractor:
         
         result.error = "yt-dlp không thể trích xuất video từ bất kỳ URL nào"
         return result
+
+    # =========================================================================
+    # Strategy 0B: BiliBili (bilibili.tv / bilibili.com / b23.tv)
+    # =========================================================================
+    def _try_bilibili(self, page_url):
+        """Extract BiliBili DASH video metadata and quality options via yt-dlp."""
+        import subprocess
+        result = ExtractionResult()
+
+        ytdlp_cmd = self._find_ytdlp()
+        if not ytdlp_cmd:
+            result.error = "yt-dlp chưa được cài đặt. Chạy: pip install yt-dlp"
+            self.callback(result.error)
+            return result
+
+        try:
+            if ytdlp_cmd == 'python -m yt_dlp':
+                cmd = ['python', '-m', 'yt_dlp']
+            else:
+                cmd = [ytdlp_cmd]
+
+            cmd.extend([
+                '--dump-json',
+                '--no-warnings',
+                '--no-playlist',
+                '--socket-timeout', '20',
+                '--user-agent', self.USER_AGENT,
+                page_url
+            ])
+
+            self.callback(f"  Đang phân tích metadata BiliBili bằng yt-dlp: {page_url[:120]}")
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True,
+                timeout=60, encoding='utf-8', errors='replace'
+            )
+
+            if proc.returncode != 0 or not proc.stdout.strip():
+                stderr = proc.stderr.strip()[:250] if proc.stderr else 'Không có phản hồi'
+                result.error = f"yt-dlp không trích xuất được BiliBili: {stderr}"
+                self.callback(f"  {result.error}")
+                return result
+
+            info = json.loads(proc.stdout.strip().splitlines()[0])
+            title = info.get('title', '')
+            formats = info.get('formats', [])
+
+            # Group video formats by height, preferring AVC (H.264) for maximum playback compatibility
+            best_by_height = {}
+            for fmt in formats:
+                vcodec = fmt.get('vcodec') or 'none'
+                if vcodec == 'none':
+                    continue
+                fmt_id = str(fmt.get('format_id', ''))
+                if not fmt_id:
+                    continue
+                height = fmt.get('height') or 0
+                width = fmt.get('width') or 0
+                res = fmt.get('resolution') or (f"{width}x{height}" if width and height else fmt_id)
+                tbr = int((fmt.get('tbr') or 0) * 1000)
+                is_avc = vcodec.lower().startswith('avc')
+
+                prev = best_by_height.get(height)
+                if prev is None:
+                    best_by_height[height] = (is_avc, tbr, fmt_id, res, vcodec, height)
+                else:
+                    # Prefer AVC over HEVC/AV1 at the same resolution; otherwise higher bitrate
+                    if (is_avc and not prev[0]) or (is_avc == prev[0] and tbr > prev[1]):
+                        best_by_height[height] = (is_avc, tbr, fmt_id, res, vcodec, height)
+
+            qualities = []
+            for height in sorted(best_by_height.keys(), reverse=True):
+                is_avc, tbr, fmt_id, res, vcodec, h = best_by_height[height]
+                codec_tag = 'H.264' if is_avc else vcodec.split('.')[0].upper()
+                label = f"{h}p ({res} - {codec_tag})" if h else f"{res} ({codec_tag})"
+                qualities.append({
+                    'url': page_url,
+                    'resolution': res,
+                    'bandwidth': tbr or (h * 1000),
+                    'label': label,
+                    'format_id': f"{fmt_id}+bestaudio/best"
+                })
+
+            parsed = urllib.parse.urlparse(page_url)
+            result.success = True
+            result.use_ytdlp = True
+            result.ytdlp_url = page_url
+            result.m3u8_url = page_url
+            result.method_used = 'bilibili_ytdlp'
+            result.title = title
+            result.qualities = qualities
+            result.referer = f"{parsed.scheme}://{parsed.netloc}/"
+
+            self.callback(f"  ✓ BiliBili: {title} ({len(qualities)} mức chất lượng DASH — tự động ghép hình + tiếng MP4)")
+            return result
+
+        except subprocess.TimeoutExpired:
+            result.error = "yt-dlp timeout khi phân tích BiliBili (60s)"
+            self.callback(f"  {result.error}")
+            return result
+        except Exception as e:
+            result.error = f"Lỗi trích xuất BiliBili: {e}"
+            self.callback(f"  {result.error}")
+            return result
     
     def _find_ytdlp(self):
         """Find yt-dlp executable."""
